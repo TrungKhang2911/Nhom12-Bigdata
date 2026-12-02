@@ -1,38 +1,34 @@
-# Hướng dẫn Crawl Dữ liệu & Nạp vào MongoDB
+# Hướng dẫn Crawl Dữ liệu Đa Nền Tảng
 
-Tài liệu này hướng dẫn cách thu thập đánh giá từ **Tiki**, **Google Play** và **App Store**, sau đó nạp vào **MongoDB** (Atlas hoặc Docker local) và tự động chạy phân tích cảm xúc NLP.
+Công cụ thu thập đánh giá người dùng từ **Tiki**, **Google Play** và **App Store** theo cơ chế **Hàng đợi (Queue)**, lưu cục bộ thành **đúng 1 file Parquet chuẩn hóa duy nhất cho mỗi nền tảng** (`tiki.parquet`, `google_play.parquet`, `app_store.parquet`), sẵn sàng để đưa lên **HDFS / PySpark / NLP / MongoDB** của dự án.
 
 ---
 
-## 1. Cài đặt môi trường (PowerShell — làm 1 lần đầu)
+## 1. Tính năng chính
+
+- **Hàng đợi Crawl (Queue) bền vững**: thêm từng URL vào hàng đợi, chạy tuần tự; link nào xong tự động rời khỏi hàng đợi sang mục **✅ Đã crawl** (có nút đưa lại vào hàng đợi để crawl tiếp).
+- **1 file duy nhất cho mỗi nền tảng**: mỗi lần crawl đều tự gộp vào file `<nền_tảng>.parquet` hiện có, không sinh nhiều file lẻ.
+- **Chống trùng lặp tuyệt đối**: dùng khóa chính `record_id` (`SHA-256` của `[source_domain, country, item_id, source_review_id]`).
+- **Checkpoint 2 chế độ**:
+  - **⏩ Resume**: tiếp tục cào phần **comment cũ hơn** từ đúng `page` / `continuation_token` đã dừng trước đó.
+  - **⚡ Cập nhật mới nhất (Early-Stop)**: quét từ trang 1 để lấy **comment mới phát sinh**, tự dừng khi gặp *N* trang liên tiếp trùng 100% và **giữ nguyên điểm dừng phần lịch sử cũ**.
+- **Tự động sắp xếp lại sau mỗi lần cập nhật**: toàn bộ dữ liệu (kể cả dữ liệu mới thêm sau) luôn được sắp xếp chuẩn theo **`(item_id ASC, review_time DESC, record_id ASC)`**.
+- **File thống kê riêng (`catalog_summary.json`)**: lưu sẵn số sản phẩm, dung lượng file và số lượng comment từng sản phẩm để hiển thị tức thì trên giao diện.
+
+---
+
+## 2. Cài đặt môi trường (PowerShell — làm 1 lần đầu)
 
 Yêu cầu **Python 3.10**.
 
 ```powershell
-# 1. Tạo môi trường ảo
 python -m venv .venv
-
-# 2. Cài thư viện cần thiết (crawler + MongoDB + NLP + giao diện Streamlit)
-.\.venv\Scripts\python.exe -m pip install "pymongo[srv]==4.6.3" python-dotenv==1.0.1 requests==2.31.0 google-play-scraper==1.2.4 numpy==1.26.4 pandas==2.2.1 scikit-learn==1.4.1.post1 pyvi==0.1.1 joblib==1.4.2 streamlit==1.32.2 plotly==5.20.0
-
-# 3. Tạo file .env từ mẫu và điền chuỗi kết nối MongoDB
-Copy-Item .env.example .env
-```
-
-Mở file `.env` và điền 2 dòng (nếu dùng MongoDB Atlas):
-```env
-MONGO_URI=mongodb+srv://<username>:<password>@<cluster>.mongodb.net/?retryWrites=true&w=majority
-MONGO_DATABASE=sentiment
-```
-
-Khởi tạo cấu trúc database (collections, index, validator) — chỉ cần chạy 1 lần đầu:
-```powershell
-.\.venv\Scripts\python.exe init_mongo.py
+.\.venv\Scripts\python.exe -m pip install requests==2.31.0 google-play-scraper==1.2.4 pandas==2.2.1 pyarrow>=14.0.0 streamlit==1.32.2
 ```
 
 ---
 
-## 2. Cách 1 — Crawl qua Giao diện Web Streamlit (Khuyên dùng)
+## 3. Hướng dẫn sử dụng Giao diện Crawl (Streamlit)
 
 Khởi chạy giao diện:
 ```powershell
@@ -40,56 +36,75 @@ Khởi chạy giao diện:
 ```
 Trình duyệt sẽ mở tại `http://localhost:8501`.
 
-### Các bước crawl tại Tab 1 (`🚀 Thu thập & Nạp CSDL`)
+### Tab 1 — `🚀 Hàng đợi Crawl`
 1. **Chọn nền tảng**: `Tiki`, `Google Play` hoặc `App Store`.
-2. **Dán URL sản phẩm / ứng dụng** (hoặc nhập trực tiếp ID):
+2. **Thêm link vào hàng đợi**: dán 1 URL sản phẩm/ứng dụng (hoặc ID) rồi bấm **➕ Thêm vào hàng đợi** (lặp lại cho các link khác):
    - **Tiki**: `https://tiki.vn/sach-nha-gia-kim-p52789367.html` (hoặc `52789367`)
    - **Google Play**: `https://play.google.com/store/apps/details?id=com.facebook.katana&hl=vi&gl=VN` (hoặc `com.facebook.katana`)
    - **App Store**: `https://apps.apple.com/vn/app/facebook/id284882215` (hoặc `284882215`)
-3. **Chọn chế độ tải**:
-   - Nhập số lượng review tối đa, **hoặc** tick **♾️ Tải toàn bộ đánh giá (nạp cuốn chiếu từng lô)** để tải không giới hạn (mặc định 200 review/lô, tự dừng nếu CSDL gần đầy ngưỡng an toàn).
-   - Nên để **Độ trễ (`delay`)** từ `0.5` đến `1.0` giây để tránh bị chặn IP.
-   - Bật **Tự động chạy NLP** để dữ liệu tự đi thẳng qua `raw_reviews` → `reviews` (`Positive` / `Neutral` / `Negative`) → `daily_metrics`.
-4. Bấm **🚀 Bắt đầu Crawl & Nạp cuốn chiếu vào CSDL**.
+3. **Chọn chế độ Checkpoint**:
+   - **⏩ Resume** để cào tiếp phần comment cũ hơn chưa crawl.
+   - **⚡ Cập nhật mới nhất (Early-Stop)** để hút comment mới phát sinh (mặc định tự dừng sau `2` trang trùng liên tiếp).
+4. **Chọn điều kiện dừng cho mỗi link**: theo **số lượng bình luận**, theo **dung lượng (MB)**, hoặc **♾️ Không giới hạn**.
+5. Điều chỉnh **độ trễ giữa các trang** (khuyên dùng `0.5 – 1.0` giây để tránh bị chặn IP) rồi bấm **🚀 Chạy hàng đợi**.
+6. Link crawl xong tự động chuyển xuống mục **✅ Các link đã crawl** kèm kết quả (`+mới | trùng`). Khi muốn crawl tiếp/cập nhật thêm cho link đó, bấm **🔁 Crawl lại**.
 
-### Xem thống kê dữ liệu tại Tab 2 (`🗄️ Khám phá & Thống kê CSDL`)
-- Xem tổng số bản ghi, dung lượng CSDL đã dùng & còn lại, biểu đồ phân bố cảm xúc, danh sách sản phẩm (`entities`) và lịch sử đợt chạy (`pipeline_runs`).
-- Bấm nút **📦 Tính số bản ghi & dung lượng theo nền tảng** để xem chi tiết số lượng và dung lượng (MB) đã crawl của từng nền tảng.
+### Tab 2 — `📂 Quản lý File & Thống kê`
+- Hiển thị tức thì thông tin đọc từ `data/crawled/catalog_summary.json`: tổng số comment, tổng sản phẩm/app, dung lượng từng file `.parquet`, **bảng số lượng comment chi tiết từng sản phẩm**, bảng **Checkpoint** và xem trước dữ liệu đã sắp xếp.
 
 ---
 
-## 3. Cách 2 — Crawl hàng loạt bằng Dòng lệnh (CLI)
+## 4. Cấu trúc thư mục đầu ra (`data/crawled/`)
 
-Phù hợp khi muốn cào nhiều sản phẩm theo danh sách file cấu hình, có **checkpoint SQLite** để chạy tiếp khi rớt mạng và xuất file **JSON + JSONL + CSV** cục bộ:
-
-```powershell
-# Google Play & App Store (sửa danh sách app và limit trong config/crawl_jobs.json)
-Copy-Item config/crawl_jobs.example.json config/crawl_jobs.json
-.\.venv\Scripts\python.exe -m src.ingestion.collect --config config/crawl_jobs.json --output-dir data/raw/mobile_reviews
-
-# Tiki (sửa danh sách sản phẩm trong config/crawl_jobs.tiki.json)
-Copy-Item config/crawl_jobs.tiki.example.json config/crawl_jobs.tiki.json
-.\.venv\Scripts\python.exe -m src.ingestion.collect --config config/crawl_jobs.tiki.json --output-dir data/raw/ecommerce_reviews
-
-# Nạp các file .jsonl đã cào vào MongoDB
-.\.venv\Scripts\python.exe -m src.ingestion.import_to_mongo --input-dir data/raw/mobile_reviews --sources google_play app_store
-.\.venv\Scripts\python.exe -m src.ingestion.import_to_mongo --input-dir data/raw/ecommerce_reviews --sources tiki
+```text
+data/crawled/
+├── tiki.parquet               # File dữ liệu chuẩn hóa duy nhất của Tiki
+├── google_play.parquet        # File dữ liệu chuẩn hóa duy nhất của Google Play
+├── app_store.parquet          # File dữ liệu chuẩn hóa duy nhất của App Store
+├── catalog_summary.json       # File thống kê riêng (số sản phẩm, dung lượng, số comment/sản phẩm)
+└── .state/
+    └── checkpoint.sqlite3     # Trạng thái nội bộ: hàng đợi, checkpoint cursor & chống trùng
 ```
 
+> **Lưu ý khi chia nhóm & gộp dữ liệu**: Nên phân công mỗi thành viên phụ trách **1 nền tảng** (`tiki.parquet`, `google_play.parquet`, `app_store.parquet`). Khi đưa lên **HDFS / Spark / MongoDB**, chỉ cần gom 3 file `.parquet` (không cần copy thư mục `.state/`) vào chung 1 thư mục là Spark đọc gộp tự động.
+
 ---
 
-## 4. Lưu ý & Giới hạn từng nền tảng
+## 5. Cấu trúc dữ liệu chung (Unified Schema — 17 cột)
 
-- **Tiki**: Hỗ trợ tải hết đến trang cuối (20 bình luận/trang).
-- **Google Play**: Không giới hạn cứng; với app lớn nên đặt mức hợp lý (`1.000 – 3.000` review/app) để cân bằng dữ liệu và không chiếm hết hạn mức 512 MB của Atlas miễn phí.
-- **App Store**: Apple RSS công khai giới hạn tối đa **~500 review / ứng dụng**.
+Cả 3 file `.parquet` đều có chung đúng **17 cột** sau, khớp sẵn để tách sang các collection `sources`, `entities`, `reviews` của MongoDB và chạy NLP:
+
+| Nhóm | Tên cột | Ý nghĩa |
+| :--- | :--- | :--- |
+| **Định danh & Nguồn** | `record_id` | Khóa duy nhất (`SHA-256` của `[source_domain, country, item_id, source_review_id]`) |
+| | `entity_key` | Khóa đối tượng (`SHA-256` của `[source_domain, country, item_id]`) |
+| | `source_domain` | Nguồn dữ liệu (`tiki`, `google_play`, `app_store`) |
+| | `domain_type` | Phân loại (`e-commerce`, `mobile_app`) |
+| | `country`, `language` | Thị trường (VD: `vn`) và ngôn ngữ (VD: `vi`) |
+| **Đối tượng** | `item_id`, `item_name` | Mã sản phẩm/app và tên hiển thị |
+| | `category`, `brand_or_developer` | Ngành hàng/thể loại và thương hiệu/nhà phát triển |
+| **Đánh giá** | `source_review_id` | Mã bình luận gốc trên nền tảng |
+| | `user_name` | Tên người đánh giá |
+| | `rating` | Điểm sao (`0.0 – 5.0`) |
+| | `review_time` | Thời gian đánh giá (ISO-8601 UTC) |
+| | `helpful_votes` | Số lượt thích / hữu ích |
+| | `raw_text` | Nội dung bình luận nguyên gốc |
+| | `collected_at` | Thời điểm thu thập (ISO-8601 UTC) |
+
+---
+
+## 6. Lưu ý & Giới hạn từng nền tảng
+
+- **Thứ tự crawl của cả 3 API**: **Mới nhất → Cũ nhất**.
+- **Tiki**: API công khai (20 review/trang), hỗ trợ tải đến hết `last_page`, resume theo số trang (`page`).
+- **Google Play**: Không giới hạn cứng, resume theo `continuation_token`; nên đặt giới hạn hợp lý (VD: `1.000 – 3.000` review/app) với các app rất lớn.
+- **App Store**: Apple RSS công khai giới hạn tối đa **~500 review / ứng dụng** (10 trang).
 - **Shopee**: Chưa hỗ trợ do bị chặn anti-bot (HTTP 403), xem chi tiết tại [docs/crawlers.md](docs/crawlers.md).
-- **Chống trùng lặp tự động**: Có thể crawl lại cùng một URL bất kỳ lúc nào — hệ thống tự bỏ qua bình luận đã có và chỉ nạp bình luận mới.
 
 ---
 
-## 5. Chạy kiểm thử nhanh (không gọi API thật)
+## 7. Chạy kiểm thử (không gọi API thật)
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest tests/test_mongo.py tests/test_url_pipeline.py tests/test_tiki.py tests/test_collection.py -v
+.\.venv\Scripts\python.exe -m unittest tests/test_platform_crawler.py tests/test_tiki.py tests/test_collection.py -v
 ```

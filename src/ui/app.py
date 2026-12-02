@@ -1,4 +1,4 @@
-"""Giao diện Streamlit: Crawl cuốn chiếu không giới hạn từ URL -> MongoDB -> NLP -> Thống kê dung lượng CSDL."""
+"""Giao diện Streamlit: Hàng đợi Crawl theo nền tảng -> 1 File Parquet chuẩn hóa & đã sắp xếp."""
 from __future__ import annotations
 
 import sys
@@ -9,455 +9,321 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import pandas as pd
-import plotly.express as px
 import streamlit as st
 
-from src.ingestion.url_pipeline import (
-    DEFAULT_ATLAS_QUOTA_MB,
+from src.ingestion.platform_crawler import (
+    DEFAULT_OUTPUT_DIR,
     PLATFORM_EXAMPLES,
     PLATFORM_LABELS,
-    get_db_storage_info,
-    get_platform_data_stats,
-    parse_target_url,
-    run_url_to_mongo_pipeline,
+    UNIFIED_COLUMNS,
+    PlatformParquetStore,
+    run_platform_queue,
 )
-from src.serving import mongo_client
 
 st.set_page_config(
-    page_title="Nhóm 12 — Thu thập & Phân tích Cảm xúc",
-    page_icon="📊",
+    page_title="Nhóm 12 — Công cụ Crawl Dữ liệu Đa Nền Tảng",
+    page_icon="🕷️",
     layout="wide",
 )
 
-# ============================================================================
-# SIDEBAR: CẤU HÌNH HẠN MỨC DUNG LƯỢNG & LÔ NẠP CUỐN CHIẾU
-# ============================================================================
 with st.sidebar:
-    st.header("⚙️ Cấu hình nạp & Dung lượng")
-    quota_mb = st.number_input(
-        "Hạn mức CSDL (MB)",
-        min_value=10.0,
-        max_value=100000.0,
-        value=DEFAULT_ATLAS_QUOTA_MB,
-        step=64.0,
-        help="Mặc định 512 MB cho gói MongoDB Atlas M0 miễn phí.",
+    st.header("⚙️ Cấu hình lưu trữ")
+    output_dir = st.text_input(
+        "Thư mục chứa file Parquet",
+        value=str(DEFAULT_OUTPUT_DIR),
+        help="Mỗi nền tảng được lưu thành đúng 1 file: tiki.parquet, google_play.parquet, app_store.parquet.",
     )
     batch_size = st.number_input(
-        "Kích thước mỗi lô nạp cuốn chiếu",
+        "Kích thước mỗi lô checkpoint",
         min_value=20,
         max_value=1000,
         value=200,
         step=50,
-        help="Cứ cào đủ số review này sẽ ghi ngay vào MongoDB và chạy NLP để tiết kiệm RAM.",
+        help="Cứ cào đủ số review này sẽ ghi ngay vào checkpoint SQLite để tránh mất dữ liệu khi rớt mạng.",
     )
-    stop_when_remaining_mb = st.number_input(
-        "Tự dừng khi CSDL còn dưới (MB)",
-        min_value=0.0,
-        max_value=200.0,
-        value=10.0,
-        step=5.0,
-        help="Ngưỡng an toàn tránh tràn quota Atlas. Đặt 0 để tắt.",
-    )
+    st.divider()
+    st.markdown("**Schema chung (17 cột):**")
+    st.code("\n".join(UNIFIED_COLUMNS), language="text")
 
-st.title("📊 Hệ thống Thu thập, Nạp CSDL & Phân tích Cảm xúc")
+store = PlatformParquetStore(output_dir=output_dir)
+
+st.title("🕷️ Công cụ Crawl Dữ liệu Đa Nền Tảng (Hàng Đợi → 1 File / Nền Tảng)")
 st.caption(
-    "Hỗ trợ Tiki, Google Play, App Store → Nạp cuốn chiếu từng lô vào MongoDB Atlas → NLP 3 nhãn (Positive / Neutral / Negative)"
+    "Thêm link vào hàng đợi → Crawl tuần tự → Link xong tự chuyển sang mục Đã crawl → Cập nhật & sắp xếp `(item_id, review_time DESC)` vào `<nền_tảng>.parquet`"
 )
 
-# Thanh trạng thái dung lượng CSDL tổng quan ở đầu trang
-top_storage_container = st.container()
-
-
-def _render_storage_banner(container, storage: dict):
-    with container:
-        s1, s2, s3, s4 = st.columns(4)
-        s1.metric("Dung lượng CSDL đã dùng", f"{storage['used_mb']:.2f} MB", help="storageSize + indexSize trên đĩa")
-        s2.metric("Dung lượng CSDL còn lại", f"{storage['remaining_mb']:.2f} MB", help=f"Trên tổng hạn mức {storage['quota_mb']:.0f} MB")
-        s3.metric("Dữ liệu logic (dataSize)", f"{storage['data_mb']:.2f} MB", help="Dung lượng chưa nén của toàn bộ document")
-        s4.metric("Mức sử dụng CSDL", f"{storage['used_pct']:.1f}%")
-        st.progress(min(max(storage["used_pct"] / 100.0, 0.0), 1.0))
-
-
-try:
-    initial_storage = get_db_storage_info(quota_mb=quota_mb)
-    _render_storage_banner(top_storage_container, initial_storage)
-except Exception as exc:
-    top_storage_container.warning(f"Chưa đọc được dung lượng CSDL MongoDB: {exc}")
-
-tab_crawl, tab_explore = st.tabs(["🚀 Thu thập & Nạp CSDL", "🗄️ Khám phá & Thống kê CSDL"])
-
+tab_crawl, tab_files = st.tabs(["🚀 Hàng đợi Crawl", "📂 Quản lý File & Thống kê"])
 
 # ============================================================================
-# TAB 1: CRAWL TỪ URL & NẠP CUỐN CHIẾU VÀO MONGODB + NLP
+# TAB 1: HÀNG ĐỢI CRAWL (QUEUE) & DANH SÁCH ĐÃ CRAWL
 # ============================================================================
 with tab_crawl:
-    col_form, col_guide = st.columns([2, 1])
+    col_main, col_info = st.columns([2.2, 1])
 
-    with col_form:
+    with col_main:
         platform = st.selectbox(
             "1. Chọn nền tảng",
             options=["tiki", "google_play", "app_store"],
             format_func=lambda k: PLATFORM_LABELS[k],
         )
 
-        url_input = st.text_input(
-            "2. Nhập URL sản phẩm / ứng dụng (hoặc nhập trực tiếp ID)",
-            placeholder=PLATFORM_EXAMPLES[platform],
-        )
+        # Form thêm từng link vào hàng đợi (tự xóa ô nhập sau khi bấm Thêm)
+        with st.form(key=f"add_link_form_{platform}", clear_on_submit=True):
+            fc1, fc2, fc3 = st.columns([4, 1, 1])
+            with fc1:
+                new_url = st.text_input(
+                    "2. Nhập 1 URL sản phẩm / ứng dụng (hoặc ID) để thêm vào hàng đợi",
+                    placeholder=PLATFORM_EXAMPLES[platform],
+                )
+            with fc2:
+                country = st.text_input("Quốc gia", value="vn", max_chars=2)
+            with fc3:
+                language = st.text_input("Ngôn ngữ", value="vi", max_chars=5)
 
-        if url_input.strip():
+            add_submitted = st.form_submit_button("➕ Thêm vào hàng đợi", use_container_width=True)
+            if add_submitted:
+                try:
+                    added = store.enqueue_url(
+                        platform,
+                        new_url,
+                        country=country.strip() or "vn",
+                        language=language.strip() or "vi",
+                    )
+                    st.success(f"Đã thêm `{added['item_id']}` vào hàng đợi {PLATFORM_LABELS[platform]}.")
+                except ValueError as err:
+                    st.warning(str(err))
+
+        # --- HÀNG ĐỢI ĐANG CHỜ CRAWL ---
+        pending_items = store.list_queue(platform, status="pending")
+        st.subheader(f"⏳ Hàng đợi đang chờ crawl ({len(pending_items)} link)")
+
+        if pending_items:
+            for idx, item in enumerate(pending_items, start=1):
+                qc1, qc2, qc3, qc4 = st.columns([0.5, 1.8, 3.5, 0.7])
+                qc1.markdown(f"**#{idx}**")
+                qc2.markdown(f"`{item['item_id']}`" + (f" — {item['item_name']}" if item.get("item_name") else ""))
+                qc3.caption(item["url"])
+                if qc4.button("🗑️", key=f"del_q_{item['queue_id']}", help="Xóa khỏi hàng đợi"):
+                    store.remove_queue_item(item["queue_id"])
+                    st.rerun()
+        else:
+            st.info("Hàng đợi đang trống. Hãy dán URL vào ô trên rồi bấm **➕ Thêm vào hàng đợi**.")
+
+        st.divider()
+
+        # --- TÙY CHỌN CHECKPOINT & ĐIỀU KIỆN DỪNG ---
+        opt1, opt2 = st.columns(2)
+        with opt1:
+            crawl_mode = st.radio(
+                "3. Chế độ checkpoint",
+                options=["resume", "catchup"],
+                format_func=lambda m: (
+                    "⏩ Resume (cào tiếp phần cũ)"
+                    if m == "resume"
+                    else "⚡ Cập nhật mới nhất (Early-Stop)"
+                ),
+            )
+            early_stop_pages = 2
+            if crawl_mode == "catchup":
+                early_stop_pages = int(
+                    st.number_input("Dừng sau N trang trùng liên tiếp", min_value=0, max_value=20, value=2, step=1)
+                )
+        with opt2:
+            limit_mode = st.radio(
+                "4. Điều kiện dừng cho MỖI link",
+                options=["count", "size", "unlimited"],
+                format_func=lambda m: {
+                    "count": "🔢 Giới hạn số lượng bình luận",
+                    "size": "💾 Giới hạn dung lượng (MB)",
+                    "unlimited": "♾️ Không giới hạn",
+                }[m],
+            )
+            limit_val = None
+            max_mb_val = None
+            if limit_mode == "count":
+                limit_val = int(st.number_input("Số bình luận tối đa / link", min_value=1, max_value=500000, value=200, step=100))
+            elif limit_mode == "size":
+                max_mb_val = float(st.number_input("Dung lượng tối đa / link (MB)", min_value=0.1, max_value=5000.0, value=5.0, step=1.0))
+
+        delay = st.slider("Độ trễ giữa các trang (giây)", min_value=0.0, max_value=5.0, value=0.5, step=0.1)
+
+        btn_run_col, btn_clear_col = st.columns([3, 1])
+        run_queue_btn = btn_run_col.button(
+            f"🚀 Chạy hàng đợi ({len(pending_items)} link) → `{platform}.parquet`",
+            type="primary",
+            disabled=(len(pending_items) == 0),
+            use_container_width=True,
+        )
+        if btn_clear_col.button("🧹 Xóa hàng đợi", disabled=(len(pending_items) == 0), use_container_width=True):
+            store.clear_queue(platform, status="pending")
+            st.rerun()
+
+        if run_queue_btn:
+            progress_bar = st.progress(0.0)
+            status_box = st.empty()
+
+            def _on_status(msg: str, frac: float):
+                status_box.info(msg)
+                progress_bar.progress(min(max(frac, 0.0), 1.0))
+
             try:
-                parsed_id, detected = parse_target_url(platform, url_input)
-                extra_txt = f" | Tự nhận diện: {detected}" if detected else ""
-                st.success(f"Nhận diện hợp lệ — Mã đối tượng (`item_id`): `{parsed_id}`{extra_txt}")
-            except ValueError as err:
-                st.warning(str(err))
+                res = run_platform_queue(
+                    store,
+                    platform,
+                    limit=limit_val,
+                    max_mb=max_mb_val,
+                    batch_size=int(batch_size),
+                    delay=float(delay),
+                    resume=(crawl_mode == "resume"),
+                    early_stop_duplicate_pages=early_stop_pages,
+                    status_callback=_on_status,
+                )
+                st.session_state["last_queue_run"] = res
+                st.rerun()
+            except Exception as exc:
+                progress_bar.empty()
+                status_box.error(f"Lỗi khi chạy hàng đợi: {exc}")
 
-        unlimited = st.checkbox(
-            "♾️ Tải toàn bộ đánh giá của sản phẩm (không giới hạn — nạp cuốn chiếu từng lô)",
-            value=False,
-        )
-        if unlimited:
-            if platform == "app_store":
-                st.caption("ℹ️ Lưu ý: Apple RSS công khai giới hạn tối đa ~500 đánh giá mỗi ứng dụng.")
-            elif platform == "google_play":
-                st.caption(
-                    "ℹ️ Lưu ý: Ứng dụng lớn trên Google Play có thể có rất nhiều đánh giá; "
-                    f"hệ thống sẽ nạp cuốn chiếu {int(batch_size)} dòng/lô và tự dừng nếu CSDL còn dưới {stop_when_remaining_mb:.0f} MB."
+        if "last_queue_run" in st.session_state:
+            last_res = st.session_state["last_queue_run"]
+            if last_res.get("source_domain") == platform and last_res.get("file_info"):
+                finfo = last_res["file_info"]
+                st.success(
+                    f"Vừa chạy xong **{last_res['processed_links']} link**: thêm mới **{last_res['total_inserted']:,}** "
+                    f"(trùng {last_res['total_already_existed']:,}) → `{finfo['path']}` "
+                    f"(**{finfo['row_count']:,} dòng**, **{finfo['size_mb']:.2f} MB**)."
                 )
 
-        c1, c2, c3, c4 = st.columns(4)
-        with c1:
-            limit_val = st.number_input(
-                "Số lượng tối đa",
-                min_value=1,
-                max_value=100000,
-                value=200,
-                step=100,
-                disabled=unlimited,
-            )
-        with c2:
-            country = st.text_input("Quốc gia (2 ký tự)", value="vn", max_chars=2)
-        with c3:
-            language = st.text_input("Ngôn ngữ", value="vi", max_chars=5)
-        with c4:
-            delay = st.number_input("Độ trễ (giây)", min_value=0.0, max_value=10.0, value=0.5, step=0.1)
+        st.divider()
 
-        run_nlp = st.checkbox(
-            "Tự động chạy NLP phân tích cảm xúc (Positive / Neutral / Negative) & tổng hợp báo cáo ngày",
-            value=True,
-        )
+        # --- DANH SÁCH ĐÃ CRAWL XONG ---
+        done_items = store.list_queue(platform, status="completed")
+        hd_done1, hd_done2 = st.columns([3, 1])
+        hd_done1.subheader(f"✅ Các link đã crawl ({len(done_items)} link)")
+        if hd_done2.button("🗑️ Xóa lịch sử", key=f"clear_done_{platform}", disabled=(len(done_items) == 0), use_container_width=True):
+            store.clear_queue(platform, status="completed")
+            st.rerun()
 
-        start_btn = st.button("🚀 Bắt đầu Crawl & Nạp cuốn chiếu vào CSDL", type="primary", use_container_width=True)
+        if done_items:
+            for item in done_items:
+                dc1, dc2, dc3, dc4 = st.columns([1.1, 2.0, 2.5, 1.0])
+                badge = "✅ Đã crawl" if item["status"] == "done" else "❌ Lỗi"
+                dc1.markdown(f"**{badge}**")
+                dc2.markdown(f"`{item['item_id']}`" + (f" — {item['item_name']}" if item.get("item_name") else ""))
+                dc3.caption(f"{item.get('last_result') or ''} • {item.get('finished_at') or ''}")
+                if dc4.button("🔁 Crawl lại", key=f"requeue_{item['queue_id']}", help="Đưa lại vào hàng đợi"):
+                    store.requeue_item(item["queue_id"])
+                    st.rerun()
+        else:
+            st.caption("Chưa có link nào hoàn tất. Link crawl xong sẽ tự động rời khỏi hàng đợi và hiện tại đây.")
 
-    with col_guide:
+    with col_info:
+        target_file = store.parquet_path(platform)
         st.info(
-            "**Cơ chế nạp cuốn chiếu từng lô:**\n"
-            f"- Cứ cào đủ **{int(batch_size)} bình luận** sẽ đẩy ngay vào `raw_reviews` → chạy NLP → lưu vào `reviews` rồi giải phóng RAM.\n"
-            "- Sau mỗi lô, giao diện cập nhật trực tiếp **dung lượng đã tải** và **dung lượng CSDL còn lại**.\n"
-            f"- Tự động dừng an toàn nếu CSDL còn dưới **{stop_when_remaining_mb:.0f} MB**."
+            f"**File đầu ra duy nhất ({PLATFORM_LABELS[platform]}):**\n"
+            f"`{target_file}`\n\n"
+            f"**File thống kê riêng:**\n`{store.summary_path}`\n\n"
+            "- Link crawl xong tự rời khỏi hàng đợi sang mục **✅ Đã crawl**.\n"
+            "- Chống trùng 100% theo `record_id`.\n"
+            "- Luôn sắp xếp theo `(item_id ASC, review_time DESC)`."
         )
         st.markdown("**Ví dụ URL hợp lệ:**")
         st.code(
-            f"Tiki:        {PLATFORM_EXAMPLES['tiki']}\n"
-            f"Google Play: {PLATFORM_EXAMPLES['google_play']}\n"
-            f"App Store:   {PLATFORM_EXAMPLES['app_store']}",
+            f"Tiki:\n{PLATFORM_EXAMPLES['tiki']}\n\n"
+            f"Google Play:\n{PLATFORM_EXAMPLES['google_play']}\n\n"
+            f"App Store:\n{PLATFORM_EXAMPLES['app_store']}",
             language="text",
         )
 
-    if start_btn:
-        if not url_input.strip():
-            st.error("Vui lòng nhập URL sản phẩm hoặc ứng dụng trước khi chạy.")
-        else:
-            progress_bar = st.progress(0.0)
-            status_box = st.empty()
-            live_metrics_box = st.empty()
-
-            def _update_ui(message: str, frac: float):
-                status_box.info(message)
-                progress_bar.progress(min(max(frac, 0.0), 1.0))
-
-            def _on_batch_done(info: dict):
-                st_info = info["storage"]
-                with live_metrics_box.container():
-                    lm1, lm2, lm3, lm4, lm5 = st.columns(5)
-                    lm1.metric("Số lô đã nạp", info["batches"])
-                    lm2.metric("Đã tải (review)", f"{info['crawled']:,}")
-                    lm3.metric("Dung lượng đã tải", f"{info['downloaded_mb']:.2f} MB")
-                    lm4.metric("CSDL đã dùng", f"{st_info['used_mb']:.2f} MB")
-                    lm5.metric("CSDL còn lại", f"{st_info['remaining_mb']:.2f} MB")
-
-            try:
-                result = run_url_to_mongo_pipeline(
-                    source=platform,
-                    url_or_id=url_input,
-                    limit=None if unlimited else int(limit_val),
-                    batch_size=int(batch_size),
-                    country=country.strip() or "vn",
-                    language=language.strip() or "vi",
-                    delay=float(delay),
-                    run_nlp=run_nlp,
-                    quota_mb=float(quota_mb),
-                    stop_when_remaining_mb=float(stop_when_remaining_mb),
-                    status_callback=_update_ui,
-                    batch_callback=_on_batch_done,
-                )
-                stats = result["stats"]
-                final_storage = result["storage"]
-
-                if stats.get("stopped_due_to_quota"):
-                    status_box.warning(
-                        f"Đã dừng sớm vì CSDL chạm ngưỡng an toàn! "
-                        f"Các lô trước ({stats['crawled']:,} review) đã lưu an toàn cho **{result['item_name'] or result['item_id']}**."
-                    )
-                else:
-                    status_box.success(
-                        f"Hoàn tất đợt nạp `{result['run_id']}` cho **{result['item_name'] or result['item_id']}**!"
-                    )
-
-                m1, m2, m3, m4, m5, m6 = st.columns(6)
-                m1.metric("Đã crawl", f"{stats['crawled']:,}")
-                m2.metric("Thêm mới (raw)", f"{stats['raw_inserted']:,}")
-                m3.metric("Đã chạy NLP", f"{stats['nlp_processed']:,}")
-                m4.metric("Dung lượng đã tải", f"{stats['downloaded_mb']:.2f} MB")
-                m5.metric("CSDL đã dùng", f"{final_storage['used_mb']:.2f} MB")
-                m6.metric("CSDL còn lại", f"{final_storage['remaining_mb']:.2f} MB")
-
-                if result["sentiment_summary"]:
-                    st.subheader("Phân bố cảm xúc của đợt crawl vừa rồi")
-                    sent_df = pd.DataFrame(
-                        [{"Cảm xúc": k, "Số lượng": v} for k, v in result["sentiment_summary"].items()]
-                    )
-                    fig = px.bar(
-                        sent_df,
-                        x="Cảm xúc",
-                        y="Số lượng",
-                        color="Cảm xúc",
-                        color_discrete_map={
-                            "Positive": "#2ecc71",
-                            "Neutral": "#95a5a6",
-                            "Negative": "#e74c3c",
-                        },
-                    )
-                    st.plotly_chart(fig, use_container_width=True)
-
-                if result["sample_reviews"]:
-                    st.subheader("Xem trước bình luận vừa xử lý (tối đa 30 dòng)")
-                    preview_df = pd.DataFrame(
-                        [
-                            {
-                                "Thời gian": r.get("review_time"),
-                                "Sao": r.get("rating"),
-                                "Cảm xúc": r.get("sentiment_label"),
-                                "Điểm NLP": r.get("sentiment_score"),
-                                "Chất lượng": r.get("quality_status"),
-                                "Bình luận gốc": r.get("raw_text"),
-                                "Khía cạnh": str(r.get("aspects")),
-                            }
-                            for r in result["sample_reviews"]
-                        ]
-                    )
-                    st.dataframe(preview_df, use_container_width=True)
-            except Exception as exc:
-                progress_bar.empty()
-                status_box.error(f"Lỗi trong quá trình thực thi: {exc}")
-
 
 # ============================================================================
-# TAB 2: KHÁM PHÁ & THỐNG KÊ DỮ LIỆU HIỆN CÓ TRONG MONGODB
+# TAB 2: QUẢN LÝ FILE PARQUET, THỐNG KÊ SẢN PHẨM & CHECKPOINT
 # ============================================================================
-with tab_explore:
-    if st.button("🔄 Làm mới dữ liệu từ MongoDB"):
-        st.rerun()
+with tab_files:
+    c_btn1, c_m1, c_m2, c_m3, c_m4 = st.columns([1.4, 1, 1, 1, 1])
+    if c_btn1.button("🔄 Tính lại file thống kê"):
+        catalog = store.update_catalog_summary()
+    else:
+        catalog = store.load_catalog_summary()
 
-    try:
-        db = mongo_client._get_db()
-        storage = get_db_storage_info(quota_mb=quota_mb, db=db)
+    c_m1.metric("Tổng số comment", f"{catalog.get('total_rows', 0):,}")
+    c_m2.metric("Tổng sản phẩm / App", f"{catalog.get('total_items', 0):,}")
+    c_m3.metric("Tổng dung lượng Parquet", f"{catalog.get('total_size_mb', 0.0):.2f} MB")
+    c_m4.metric("Ổ đĩa còn trống", f"{store.get_disk_free_gb():.1f} GB")
 
-        counts = {
-            name: db[name].count_documents({})
-            for name in (
-                "raw_reviews",
-                "reviews",
-                "entities",
-                "daily_metrics",
-                "pipeline_runs",
-                "rejected_records",
-                "sources",
-            )
-        }
+    st.caption(
+        f"Đọc trực tiếp từ file thống kê riêng: `{store.summary_path}` (cập nhật lúc: `{catalog.get('updated_at', '')}`)"
+    )
 
-        k1, k2, k3, k4, k5, k6 = st.columns(6)
-        k1.metric("Raw Reviews", f"{counts['raw_reviews']:,}")
-        k2.metric("Reviews (đã NLP)", f"{counts['reviews']:,}")
-        k3.metric("Sản phẩm / App", f"{counts['entities']:,}")
-        k4.metric("Daily Metrics", f"{counts['daily_metrics']:,}")
-        k5.metric("CSDL đã dùng", f"{storage['used_mb']:.2f} MB")
-        k6.metric("CSDL còn lại", f"{storage['remaining_mb']:.2f} MB")
+    st.subheader("📦 Tổng hợp theo từng nền tảng")
+    platforms_dict = catalog.get("platforms", {})
+    df_sum = pd.DataFrame(
+        [
+            {
+                "Nền tảng": r["platform_name"],
+                "Tên file": r["file_name"],
+                "Số sản phẩm / App": r["item_count"],
+                "Tổng số comment": r["row_count"],
+                "Dung lượng file (MB)": r["size_mb"],
+                "Đường dẫn": r["file_path"],
+            }
+            for r in platforms_dict.values()
+        ]
+    )
+    st.dataframe(df_sum, use_container_width=True, hide_index=True)
 
-        st.divider()
-        st.subheader("📦 Lượng data đã crawl theo từng nền tảng (Số bản ghi & Dung lượng)")
-        st.caption("Chỉ tính toán khi bạn bấm nút bên dưới để không làm chậm quá trình crawl.")
-        if st.button("📦 Tính số bản ghi & dung lượng theo nền tảng", key="btn_platform_stats"):
-            with st.spinner("Đang thống kê số bản ghi và dung lượng BSON theo từng nền tảng..."):
-                st.session_state["platform_data_stats"] = get_platform_data_stats(db=db)
-
-        platform_stats = st.session_state.get("platform_data_stats")
-        if platform_stats:
-            df_plat = pd.DataFrame(
-                [
-                    {
-                        "Nền tảng": r["platform_name"],
-                        "Sản phẩm / App": r["entity_count"],
-                        "Bản ghi thô (raw_reviews)": r["raw_count"],
-                        "Dung lượng thô (MB)": r["raw_mb"],
-                        "Bản ghi đã NLP (reviews)": r["nlp_count"],
-                        "Dung lượng NLP (MB)": r["nlp_mb"],
-                        "Tổng dung lượng (MB)": r["total_mb"],
-                    }
-                    for r in platform_stats
-                ]
-            )
-            st.dataframe(df_plat, use_container_width=True, hide_index=True)
-
-            p_col1, p_col2 = st.columns(2)
-            with p_col1:
-                fig_p_cnt = px.bar(
-                    df_plat,
-                    x="Nền tảng",
-                    y="Bản ghi thô (raw_reviews)",
-                    color="Nền tảng",
-                    title="Số bản ghi đã crawl theo nền tảng",
-                )
-                st.plotly_chart(fig_p_cnt, use_container_width=True)
-            with p_col2:
-                fig_p_mb = px.bar(
-                    df_plat,
-                    x="Nền tảng",
-                    y="Tổng dung lượng (MB)",
-                    color="Nền tảng",
-                    title="Tổng dung lượng BSON (MB) theo nền tảng",
-                )
-                st.plotly_chart(fig_p_mb, use_container_width=True)
-
-        st.divider()
-
-        col_left, col_right = st.columns(2)
-
-        with col_left:
-            st.subheader("Phân bố cảm xúc (Collection `reviews`)")
-            sent_rows = list(
-                db.reviews.aggregate(
-                    [
-                        {"$group": {"_id": "$sentiment_label", "count": {"$sum": 1}}},
-                        {"$sort": {"count": -1}},
-                    ]
-                )
-            )
-            if sent_rows:
-                df_sent = pd.DataFrame(
-                    [{"Cảm xúc": r["_id"] or "Unknown", "Số lượng": r["count"]} for r in sent_rows]
-                )
-                fig_sent = px.pie(
-                    df_sent,
-                    names="Cảm xúc",
-                    values="Số lượng",
-                    color="Cảm xúc",
-                    color_discrete_map={
-                        "Positive": "#2ecc71",
-                        "Neutral": "#95a5a6",
-                        "Negative": "#e74c3c",
-                    },
-                )
-                st.plotly_chart(fig_sent, use_container_width=True)
-            else:
-                st.info("Chưa có dữ liệu trong collection `reviews`. Hãy crawl ở Tab 1 để nạp dữ liệu.")
-
-        with col_right:
-            st.subheader("Số lượng bình luận theo nền tảng")
-            src_rows = list(
-                db.raw_reviews.aggregate(
-                    [
-                        {"$group": {"_id": "$source_domain", "count": {"$sum": 1}}},
-                        {"$sort": {"count": -1}},
-                    ]
-                )
-            )
-            if src_rows:
-                df_src = pd.DataFrame(
-                    [
-                        {"Nền tảng": PLATFORM_LABELS.get(r["_id"], r["_id"]), "Số lượng": r["count"]}
-                        for r in src_rows
-                    ]
-                )
-                fig_src = px.bar(df_src, x="Nền tảng", y="Số lượng", color="Nền tảng")
-                st.plotly_chart(fig_src, use_container_width=True)
-            else:
-                st.info("Chưa có dữ liệu trong collection `raw_reviews`.")
-
-        st.subheader("Danh sách sản phẩm / ứng dụng (`entities`)")
-        entities_docs = list(db.entities.find({}, {"raw_metadata": 0}).sort("last_seen_at", -1).limit(50))
-        if entities_docs:
-            st.dataframe(pd.DataFrame(entities_docs), use_container_width=True)
-        else:
-            st.info("Chưa có entity nào.")
-
-        st.subheader("Xem nhanh bình luận đã phân tích (`reviews`)")
-        f1, f2 = st.columns(2)
-        with f1:
-            filter_source = st.selectbox("Lọc theo nguồn", ["Tất cả", "tiki", "google_play", "app_store"])
-        with f2:
-            filter_sentiment = st.selectbox("Lọc theo cảm xúc", ["Tất cả", "Positive", "Neutral", "Negative"])
-
-        query = {}
-        if filter_source != "Tất cả":
-            query["source_domain"] = filter_source
-        if filter_sentiment != "Tất cả":
-            query["sentiment_label"] = filter_sentiment
-
-        review_docs = list(
-            db.reviews.find(
-                query,
+    st.subheader("📋 Số lượng comment chi tiết từng sản phẩm / ứng dụng")
+    item_filter = st.selectbox(
+        "Lọc sản phẩm theo nền tảng",
+        options=["all", "tiki", "google_play", "app_store"],
+        format_func=lambda k: "Tất cả" if k == "all" else PLATFORM_LABELS[k],
+        key="item_summary_filter",
+    )
+    item_rows = []
+    for src, pinfo in platforms_dict.items():
+        if item_filter != "all" and src != item_filter:
+            continue
+        for it in pinfo.get("items", []):
+            item_rows.append(
                 {
-                    "_id": 0,
-                    "source_domain": 1,
-                    "item_name": 1,
-                    "rating": 1,
-                    "sentiment_label": 1,
-                    "sentiment_score": 1,
-                    "quality_status": 1,
-                    "review_time": 1,
-                    "raw_text": 1,
-                },
+                    "Nền tảng": pinfo["platform_name"],
+                    "Mã sản phẩm / App": it["item_id"],
+                    "Tên sản phẩm / App": it["item_name"] or "",
+                    "Ngành hàng": it["category"] or "",
+                    "Thương hiệu / Dev": it["brand_or_developer"] or "",
+                    "Số lượng comment": it["comment_count"],
+                    "Điểm TB": it["avg_rating"],
+                    "Cũ nhất": it["min_review_time"],
+                    "Mới nhất": it["max_review_time"],
+                }
             )
-            .sort("review_time", -1)
-            .limit(100)
-        )
-        if review_docs:
-            st.dataframe(pd.DataFrame(review_docs), use_container_width=True)
-        else:
-            st.info("Không có bình luận nào khớp bộ lọc.")
+    if item_rows:
+        st.dataframe(pd.DataFrame(item_rows), use_container_width=True, hide_index=True)
+    else:
+        st.info("Chưa có dữ liệu sản phẩm nào.")
 
-        st.subheader("Lịch sử các đợt nạp gần nhất (`pipeline_runs`)")
-        runs = list(db.pipeline_runs.find({}).sort("started_at", -1).limit(10))
-        if runs:
-            runs_df = pd.DataFrame(
-                [
-                    {
-                        "run_id": r.get("_id"),
-                        "stage": r.get("stage"),
-                        "status": r.get("status"),
-                        "started_at": r.get("started_at"),
-                        "finished_at": r.get("finished_at"),
-                        "stats": str(r.get("stats")),
-                        "error": r.get("error"),
-                    }
-                    for r in runs
-                ]
-            )
-            st.dataframe(runs_df, use_container_width=True)
-        else:
-            st.info("Chưa có lịch sử đợt chạy nào.")
+    st.divider()
+    st.subheader("📌 Điểm dừng (Checkpoint) đã lưu")
+    cp_filter = st.selectbox(
+        "Lọc checkpoint theo nền tảng",
+        options=["all", "tiki", "google_play", "app_store"],
+        format_func=lambda k: "Tất cả" if k == "all" else PLATFORM_LABELS[k],
+    )
+    cps = store.list_checkpoints(source=None if cp_filter == "all" else cp_filter)
+    if cps:
+        st.dataframe(pd.DataFrame(cps), use_container_width=True, hide_index=True)
+    else:
+        st.info("Chưa có checkpoint nào.")
 
-    except Exception as exc:
-        st.error(f"Không thể kết nối MongoDB: {exc}")
+    st.divider()
+    st.subheader("🔍 Xem trước dữ liệu trong file Parquet (đã sắp xếp theo sản phẩm & thời gian)")
+    preview_platform = st.selectbox(
+        "Chọn file nền tảng để xem",
+        options=["tiki", "google_play", "app_store"],
+        format_func=lambda k: f"{PLATFORM_LABELS[k]} ({k}.parquet)",
+    )
+    df_prev = store.preview_platform_parquet(preview_platform, limit=100)
+    if not df_prev.empty:
+        st.dataframe(df_prev, use_container_width=True, hide_index=True)
+    else:
+        st.info(f"File `{preview_platform}.parquet` chưa được tạo hoặc đang trống.")

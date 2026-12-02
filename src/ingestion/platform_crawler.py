@@ -15,6 +15,8 @@ import math
 import re
 import shutil
 import sqlite3
+import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -65,6 +67,18 @@ _DOMAIN_TYPES = {
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def format_duration(seconds: float) -> str:
+    secs = max(0.0, float(seconds))
+    if secs < 60:
+        return f"{secs:.1f}s"
+    total_int = int(round(secs))
+    hours, rem = divmod(total_int, 3600)
+    mins, sec = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h {mins:02d}m {sec:02d}s"
+    return f"{mins}m {sec:02d}s"
 
 
 def _stable_hash(value: Any) -> str:
@@ -334,12 +348,17 @@ class PlatformParquetStore:
     def summary_path(self) -> Path:
         return self.output_dir / "catalog_summary.json"
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self):
         conn = sqlite3.connect(self.db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self):
         with self._connect() as conn:
@@ -367,6 +386,15 @@ class PlatformParquetStore:
 
                 CREATE INDEX IF NOT EXISTS idx_reviews_sort
                     ON reviews(source_domain, item_id ASC, review_time DESC, record_id ASC);
+
+                CREATE TABLE IF NOT EXISTS seen_ids (
+                    record_id TEXT PRIMARY KEY,
+                    source_domain TEXT NOT NULL,
+                    item_id TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_seen_source_item
+                    ON seen_ids(source_domain, item_id);
 
                 CREATE TABLE IF NOT EXISTS checkpoints (
                     job_key TEXT PRIMARY KEY,
@@ -450,8 +478,12 @@ class PlatformParquetStore:
                 chunk = unique_ids[i : i + 500]
                 placeholders = ",".join("?" for _ in chunk)
                 rows = conn.execute(
-                    f"SELECT record_id FROM reviews WHERE record_id IN ({placeholders})",
-                    chunk,
+                    f"""
+                    SELECT record_id FROM seen_ids WHERE record_id IN ({placeholders})
+                    UNION
+                    SELECT record_id FROM reviews WHERE record_id IN ({placeholders})
+                    """,
+                    chunk + chunk,
                 ).fetchall()
                 found.update(r["record_id"] for r in rows)
         return found
@@ -479,27 +511,37 @@ class PlatformParquetStore:
             for rec in records:
                 if rec.get("item_name"):
                     item_name = rec["item_name"]
-                cur = conn.execute(
-                    """
-                    INSERT OR IGNORE INTO reviews (
-                        record_id, entity_key, source_domain, domain_type,
-                        country, language, item_id, item_name,
-                        category, brand_or_developer, source_review_id,
-                        user_name, rating, review_time, helpful_votes,
-                        raw_text, collected_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    tuple(rec[col] for col in UNIFIED_COLUMNS),
+                seen_cur = conn.execute(
+                    "INSERT OR IGNORE INTO seen_ids (record_id, source_domain, item_id) VALUES (?, ?, ?)",
+                    (rec["record_id"], rec["source_domain"], rec["item_id"]),
                 )
-                if cur.rowcount == 1:
+                if seen_cur.rowcount == 1:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO reviews (
+                            record_id, entity_key, source_domain, domain_type,
+                            country, language, item_id, item_name,
+                            category, brand_or_developer, source_review_id,
+                            user_name, rating, review_time, helpful_votes,
+                            raw_text, collected_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        tuple(rec[col] for col in UNIFIED_COLUMNS),
+                    )
                     inserted += 1
                 else:
                     already_existed += 1
 
             total_for_item = conn.execute(
-                "SELECT COUNT(*) FROM reviews WHERE source_domain = ? AND country = ? AND item_id = ?",
-                (source, country.lower(), str(item_id)),
+                """
+                SELECT COUNT(*) FROM (
+                    SELECT record_id FROM seen_ids WHERE source_domain = ? AND item_id = ?
+                    UNION
+                    SELECT record_id FROM reviews WHERE source_domain = ? AND item_id = ?
+                )
+                """,
+                (source, str(item_id), source, str(item_id)),
             ).fetchone()[0]
 
             if preserve_checkpoint_cursor:
@@ -559,28 +601,53 @@ class PlatformParquetStore:
 
         return {"inserted": inserted, "already_existed": already_existed}
 
-    def sync_platform_parquet(self, source: str) -> Dict[str, Any]:
-        """Xuất/cập nhật đúng 1 file `<source>.parquet` đã lọc trùng và sắp xếp (item_id ASC, review_time DESC)."""
+    def sync_platform_parquet(self, source: str, *, cleanup_staging: bool = True) -> Dict[str, Any]:
+        """Gộp staging SQLite + `<source>.parquet` cũ -> lọc trùng -> sắp xếp -> ghi file mới & dọn staging SQLite."""
         cols_sql = ", ".join(UNIFIED_COLUMNS)
         with self._connect() as conn:
-            df = pd.read_sql_query(
-                f"""
-                SELECT {cols_sql}
-                FROM reviews
-                WHERE source_domain = ?
-                ORDER BY item_id ASC,
-                         CASE WHEN review_time IS NULL THEN 1 ELSE 0 END ASC,
-                         review_time DESC,
-                         record_id ASC
-                """,
+            df_staging = pd.read_sql_query(
+                f"SELECT {cols_sql} FROM reviews WHERE source_domain = ?",
                 conn,
                 params=[source],
             )
 
         target = self.parquet_path(source)
+        frames: List[pd.DataFrame] = []
+        if target.exists():
+            try:
+                df_existing = pd.read_parquet(target)
+                if not df_existing.empty:
+                    for col in UNIFIED_COLUMNS:
+                        if col not in df_existing.columns:
+                            df_existing[col] = None
+                    frames.append(df_existing[UNIFIED_COLUMNS])
+            except Exception:
+                pass
+        if not df_staging.empty:
+            frames.append(df_staging[UNIFIED_COLUMNS])
+
+        if frames:
+            df = pd.concat(frames, ignore_index=True)
+            df = df.drop_duplicates(subset=["record_id"], keep="last")
+            df = df.sort_values(
+                by=["item_id", "review_time", "record_id"],
+                ascending=[True, False, True],
+                na_position="last",
+            ).reset_index(drop=True)
+        else:
+            df = pd.DataFrame(columns=UNIFIED_COLUMNS)
+
         tmp_path = target.with_suffix(".parquet.tmp")
         df.to_parquet(tmp_path, index=False, compression="snappy")
         tmp_path.replace(target)
+
+        if cleanup_staging and not df_staging.empty:
+            with self._connect() as conn:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO seen_ids (record_id, source_domain, item_id) VALUES (?, ?, ?)",
+                    list(zip(df_staging["record_id"], df_staging["source_domain"], df_staging["item_id"])),
+                )
+                conn.execute("DELETE FROM reviews WHERE source_domain = ?", (source,))
 
         size_mb = round(target.stat().st_size / (1024 * 1024), 3) if target.exists() else 0.0
         self.update_catalog_summary()
@@ -592,55 +659,96 @@ class PlatformParquetStore:
             "size_mb": size_mb,
         }
 
+    def vacuum_checkpoint(self) -> float:
+        """Thu hồi dung lượng trống trong `checkpoint.sqlite3` sau khi dọn staging và trả về dung lượng mới (MB)."""
+        conn = sqlite3.connect(self.db_path, timeout=30)
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            conn.execute("VACUUM")
+        finally:
+            conn.close()
+        return round(self.db_path.stat().st_size / (1024 * 1024), 3) if self.db_path.exists() else 0.0
+
+    def get_checkpoint_size_mb(self) -> float:
+        total = self.db_path.stat().st_size if self.db_path.exists() else 0
+        for ext in ("-wal", "-shm"):
+            p = Path(str(self.db_path) + ext)
+            if p.exists():
+                total += p.stat().st_size
+        return round(total / (1024 * 1024), 3)
+
     def update_catalog_summary(self) -> Dict[str, Any]:
-        """Tổng hợp thông tin các file (số sản phẩm, dung lượng, số comment từng sản phẩm) và lưu vào `catalog_summary.json`."""
-        with self._connect() as conn:
-            item_rows = conn.execute(
-                """
-                SELECT
-                    source_domain,
-                    item_id,
-                    MAX(item_name) AS item_name,
-                    MAX(category) AS category,
-                    MAX(brand_or_developer) AS brand_or_developer,
-                    COUNT(*) AS comment_count,
-                    AVG(rating) AS avg_rating,
-                    MIN(review_time) AS min_review_time,
-                    MAX(review_time) AS max_review_time
-                FROM reviews
-                GROUP BY source_domain, item_id
-                ORDER BY source_domain ASC, comment_count DESC, item_id ASC
-                """
-            ).fetchall()
-
-        items_by_source: Dict[str, List[Dict[str, Any]]] = {src: [] for src in PLATFORM_LABELS}
-        for r in item_rows:
-            src = r["source_domain"]
-            items_by_source.setdefault(src, []).append(
-                {
-                    "item_id": r["item_id"],
-                    "item_name": r["item_name"],
-                    "category": r["category"],
-                    "brand_or_developer": r["brand_or_developer"],
-                    "comment_count": int(r["comment_count"] or 0),
-                    "avg_rating": round(float(r["avg_rating"]), 2) if r["avg_rating"] is not None else None,
-                    "min_review_time": r["min_review_time"],
-                    "max_review_time": r["max_review_time"],
-                }
-            )
-
+        """Tổng hợp thông tin trực tiếp từ các file `.parquet` (cộng staging chưa sync nếu có) vào `catalog_summary.json`."""
         platforms: Dict[str, Dict[str, Any]] = {}
         total_rows = 0
         total_items = 0
         total_size_mb = 0.0
 
+        with self._connect() as conn:
+            staging_counts = {
+                r["source_domain"]: int(r["cnt"])
+                for r in conn.execute(
+                    "SELECT source_domain, COUNT(*) AS cnt FROM reviews GROUP BY source_domain"
+                ).fetchall()
+            }
+
         for src, label in PLATFORM_LABELS.items():
             path = self.parquet_path(src)
-            items = items_by_source.get(src, [])
-            row_count = sum(i["comment_count"] for i in items)
-            item_count = len(items)
+            items: List[Dict[str, Any]] = []
+            row_count = 0
             size_mb = round(path.stat().st_size / (1024 * 1024), 3) if path.exists() else 0.0
 
+            if path.exists():
+                try:
+                    df = pd.read_parquet(
+                        path,
+                        columns=[
+                            "item_id",
+                            "item_name",
+                            "category",
+                            "brand_or_developer",
+                            "rating",
+                            "review_time",
+                        ],
+                    )
+                    row_count = int(len(df))
+                    if not df.empty:
+                        grouped = (
+                            df.groupby("item_id", dropna=False)
+                            .agg(
+                                item_name=("item_name", "first"),
+                                category=("category", "first"),
+                                brand_or_developer=("brand_or_developer", "first"),
+                                comment_count=("item_id", "size"),
+                                avg_rating=("rating", "mean"),
+                                min_review_time=("review_time", "min"),
+                                max_review_time=("review_time", "max"),
+                            )
+                            .reset_index()
+                            .sort_values(["comment_count", "item_id"], ascending=[False, True])
+                        )
+                        for row in grouped.to_dict(orient="records"):
+                            avg_r = row.get("avg_rating")
+                            items.append(
+                                {
+                                    "item_id": str(row["item_id"]),
+                                    "item_name": None if pd.isna(row.get("item_name")) else str(row["item_name"]),
+                                    "category": None if pd.isna(row.get("category")) else str(row["category"]),
+                                    "brand_or_developer": (
+                                        None
+                                        if pd.isna(row.get("brand_or_developer"))
+                                        else str(row["brand_or_developer"])
+                                    ),
+                                    "comment_count": int(row["comment_count"]),
+                                    "avg_rating": round(float(avg_r), 2) if avg_r is not None and not pd.isna(avg_r) else None,
+                                    "min_review_time": None if pd.isna(row.get("min_review_time")) else str(row["min_review_time"]),
+                                    "max_review_time": None if pd.isna(row.get("max_review_time")) else str(row["max_review_time"]),
+                                }
+                            )
+                except Exception:
+                    pass
+
+            item_count = len(items)
             platforms[src] = {
                 "source_domain": src,
                 "platform_name": label,
@@ -649,6 +757,7 @@ class PlatformParquetStore:
                 "exists": path.exists(),
                 "item_count": item_count,
                 "row_count": row_count,
+                "pending_sync_rows": staging_counts.get(src, 0),
                 "size_mb": size_mb,
                 "items": items,
             }
@@ -661,6 +770,7 @@ class PlatformParquetStore:
             "total_rows": total_rows,
             "total_items": total_items,
             "total_size_mb": round(total_size_mb, 3),
+            "checkpoint_mb": self.get_checkpoint_size_mb(),
             "platforms": platforms,
         }
 
@@ -682,6 +792,21 @@ class PlatformParquetStore:
         """Trả về danh sách thông tin từng nền tảng đọc trực tiếp từ `catalog_summary.json`."""
         summary = self.load_catalog_summary()
         return list(summary.get("platforms", {}).values())
+
+    def sync_all_platforms(self, *, vacuum: bool = True) -> Dict[str, Any]:
+        """Đồng bộ toàn bộ dữ liệu từ SQLite checkpoint ra `.parquet`, dọn staging & thu gọn file checkpoint."""
+        with self._connect() as conn:
+            sources = [
+                r["source_domain"]
+                for r in conn.execute("SELECT DISTINCT source_domain FROM reviews").fetchall()
+            ]
+        synced = {}
+        for src in sources:
+            synced[src] = self.sync_platform_parquet(src, cleanup_staging=True)
+        if vacuum:
+            self.vacuum_checkpoint()
+        summary = self.update_catalog_summary()
+        return {"synced": synced, "summary": summary}
 
     def get_disk_free_gb(self) -> float:
         return round(shutil.disk_usage(self.output_dir).free / (1024 * 1024 * 1024), 2)
@@ -829,6 +954,7 @@ def crawl_single_target(
     limit: Optional[int] = 200,
     max_mb: Optional[float] = None,
     batch_size: int = 200,
+    sync_every: int = 5000,
     delay: float = 0.5,
     attempts: int = 3,
     timeout: float = 30.0,
@@ -836,9 +962,12 @@ def crawl_single_target(
     early_stop_duplicate_pages: int = 2,
     sync_file: bool = True,
     progress_callback: Optional[Callable[[str], None]] = None,
+    pause_check: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
-    """Crawl 1 sản phẩm/ứng dụng có checkpoint + chống trùng + Early-Stop, rồi cập nhật file `<source>.parquet`."""
+    """Crawl 1 sản phẩm/ứng dụng có checkpoint + chống trùng + Early-Stop + tự động đồng bộ Parquet định kỳ."""
     from src.ingestion import source_pages
+
+    t0 = time.perf_counter()
 
     if max_mb is not None and max_mb <= 0:
         raise ValueError("max_mb phải lớn hơn 0.")
@@ -855,6 +984,7 @@ def crawl_single_target(
     if resume and checkpoint:
         cursor = dict(checkpoint["cursor"])
         if checkpoint["exhausted"]:
+            elapsed = time.perf_counter() - t0
             return {
                 "item_id": item_id,
                 "item_name": checkpoint.get("item_name"),
@@ -865,6 +995,8 @@ def crawl_single_target(
                 "downloaded_mb": 0.0,
                 "stopped_early": False,
                 "stopped_by_size_limit": False,
+                "elapsed_seconds": round(elapsed, 2),
+                "elapsed_text": format_duration(elapsed),
             }
     else:
         cursor = {}
@@ -879,11 +1011,13 @@ def crawl_single_target(
     total_crawled = 0
     total_inserted = 0
     total_existing = 0
+    inserted_since_sync = 0
     downloaded_bytes = 0
     exhausted_flag = False
     stopped_early = False
     reached_limit = False
     reached_size_limit = False
+    paused_flag = False
     consecutive_dup_pages = 0
     item_name: Optional[str] = checkpoint.get("item_name") if checkpoint else None
     seen_in_run: set[str] = set()
@@ -891,7 +1025,7 @@ def crawl_single_target(
     last_cursor = cursor
 
     def _flush(flush_cursor: Dict[str, Any], flush_exhausted: bool):
-        nonlocal total_inserted, total_existing
+        nonlocal total_inserted, total_existing, inserted_since_sync
         if not pending_records and not flush_exhausted:
             return
         res = store.save_batch(
@@ -907,7 +1041,12 @@ def crawl_single_target(
         )
         total_inserted += res["inserted"]
         total_existing += res["already_existed"]
+        inserted_since_sync += res["inserted"]
         pending_records.clear()
+
+        if sync_file and sync_every > 0 and inserted_since_sync >= sync_every:
+            store.sync_platform_parquet(source)
+            inserted_since_sync = 0
 
     for page_rows, next_cursor, page_exhausted in source_pages.pages(
         job, cursor, delay=delay, attempts=attempts, timeout=timeout
@@ -941,7 +1080,10 @@ def crawl_single_target(
                 reached_size_limit = True
                 break
 
-        if early_stop_active and normalized_page and not reached_limit and not reached_size_limit:
+        if pause_check and pause_check():
+            paused_flag = True
+
+        if early_stop_active and normalized_page and not reached_limit and not reached_size_limit and not paused_flag:
             if new_on_page == 0:
                 consecutive_dup_pages += 1
                 if consecutive_dup_pages >= early_stop_duplicate_pages:
@@ -949,22 +1091,29 @@ def crawl_single_target(
             else:
                 consecutive_dup_pages = 0
 
-        stopped_by_cap = reached_limit or reached_size_limit
+        stopped_by_cap = reached_limit or reached_size_limit or paused_flag
         if len(pending_records) >= batch_size or stopped_by_cap or exhausted_flag or stopped_early:
             _flush(last_cursor, exhausted_flag and not stopped_by_cap and not stopped_early)
             if progress_callback:
+                elapsed_now = format_duration(time.perf_counter() - t0)
                 progress_callback(
-                    f"`{item_name or item_id}`: quét {total_crawled:,} | thêm mới {total_inserted:,} | trùng {total_existing:,}"
+                    f"⏱️ {elapsed_now} | `{item_name or item_id}`: quét {total_crawled:,} | "
+                    f"thêm mới {total_inserted:,} | trùng {total_existing:,}"
                 )
 
         if stopped_by_cap or exhausted_flag or stopped_early:
             break
 
     file_info = store.sync_platform_parquet(source) if sync_file else None
+    elapsed = time.perf_counter() - t0
     status = (
-        "stopped_early"
-        if stopped_early
-        else ("stopped_by_size" if reached_size_limit else "succeeded")
+        "paused"
+        if paused_flag
+        else (
+            "stopped_early"
+            if stopped_early
+            else ("stopped_by_size" if reached_size_limit else "succeeded")
+        )
     )
     return {
         "item_id": item_id,
@@ -976,6 +1125,9 @@ def crawl_single_target(
         "downloaded_mb": round(downloaded_bytes / (1024 * 1024), 3),
         "stopped_early": stopped_early,
         "stopped_by_size_limit": reached_size_limit,
+        "paused": paused_flag,
+        "elapsed_seconds": round(elapsed, 2),
+        "elapsed_text": format_duration(elapsed),
         "file_info": file_info,
     }
 
@@ -1070,17 +1222,25 @@ def run_platform_queue(
     limit: Optional[int] = 200,
     max_mb: Optional[float] = None,
     batch_size: int = 200,
+    sync_every: int = 5000,
     delay: float = 0.5,
     resume: bool = True,
     early_stop_duplicate_pages: int = 2,
     status_callback: Optional[Callable[[str, float], None]] = None,
+    pause_check: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
-    """Chạy lần lượt các link đang chờ (`pending`) của nền tảng `source`; xong link nào chuyển sang `done` ngay."""
+    """Chạy lần lượt các link đang chờ (`pending`); hỗ trợ Tạm dừng (Pause) êm ái & tự dọn staging SQLite."""
+    t_queue = time.perf_counter()
     pending = store.list_queue(source, status="pending")
     results: List[Dict[str, Any]] = []
     total = len(pending)
+    was_paused = False
 
     for idx, item in enumerate(pending, start=1):
+        if pause_check and pause_check():
+            was_paused = True
+            break
+
         qid = item["queue_id"]
         item_id = item["item_id"]
         if status_callback:
@@ -1098,6 +1258,7 @@ def run_platform_queue(
                 limit=limit,
                 max_mb=max_mb,
                 batch_size=batch_size,
+                sync_every=sync_every,
                 delay=delay,
                 resume=resume,
                 early_stop_duplicate_pages=early_stop_duplicate_pages,
@@ -1107,15 +1268,29 @@ def run_platform_queue(
                     if status_callback
                     else None
                 ),
+                pause_check=pause_check,
             )
+            dur = res.get("elapsed_text", "0.0s")
+            if res.get("paused"):
+                was_paused = True
+                # Giữ nguyên link ở trạng thái `pending` để lần sau bấm Chạy tiếp tục Resume!
+                store.mark_queue_item(
+                    qid,
+                    "pending",
+                    item_name=res.get("item_name"),
+                    last_result=f"⏸️ Đã tạm dừng (+{res['inserted']:,} mới | ⏱️ {dur})",
+                )
+                results.append(res)
+                break
+
             if res["status"] == "already_exhausted":
-                summary_txt = "Đã cào hết từ trước (bỏ qua)"
+                summary_txt = f"Đã cào hết từ trước | ⏱️ {dur}"
             elif res.get("stopped_early"):
-                summary_txt = f"Early-Stop: +{res['inserted']:,} mới (trùng {res['already_existed']:,})"
+                summary_txt = f"Early-Stop: +{res['inserted']:,} mới (trùng {res['already_existed']:,}) | ⏱️ {dur}"
             elif res.get("stopped_by_size_limit"):
-                summary_txt = f"Đạt giới hạn MB: +{res['inserted']:,} mới ({res['downloaded_mb']:.2f} MB)"
+                summary_txt = f"Đạt giới hạn MB: +{res['inserted']:,} mới ({res['downloaded_mb']:.2f} MB) | ⏱️ {dur}"
             else:
-                summary_txt = f"+{res['inserted']:,} mới | trùng {res['already_existed']:,}"
+                summary_txt = f"+{res['inserted']:,} mới | trùng {res['already_existed']:,} | ⏱️ {dur}"
 
             store.mark_queue_item(
                 qid,
@@ -1139,16 +1314,29 @@ def run_platform_queue(
                 }
             )
 
-    file_info = store.sync_platform_parquet(source) if pending else None
+    file_info = store.sync_platform_parquet(source, cleanup_staging=True) if pending else None
+    if pending:
+        store.vacuum_checkpoint()
+    total_elapsed = time.perf_counter() - t_queue
     if status_callback:
-        status_callback(f"Hoàn tất hàng đợi ({total} link)!", 1.0)
+        if was_paused:
+            status_callback(
+                f"⏸️ Đã tạm dừng an toàn sau {format_duration(total_elapsed)}! "
+                "Dữ liệu đã lưu vào Parquet & checkpoint; bấm Chạy hàng đợi để tiếp tục.",
+                1.0,
+            )
+        else:
+            status_callback(f"Hoàn tất hàng đợi ({total} link) trong {format_duration(total_elapsed)}!", 1.0)
 
     return {
         "source_domain": source,
-        "processed_links": total,
+        "processed_links": len(results),
+        "paused": was_paused,
         "results": results,
         "total_inserted": sum(r.get("inserted", 0) for r in results),
         "total_already_existed": sum(r.get("already_existed", 0) for r in results),
         "total_crawled": sum(r.get("crawled", 0) for r in results),
+        "elapsed_seconds": round(total_elapsed, 2),
+        "elapsed_text": format_duration(total_elapsed),
         "file_info": file_info,
     }

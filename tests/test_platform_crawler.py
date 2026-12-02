@@ -228,6 +228,67 @@ class TestPlatformCrawler(unittest.TestCase):
             done = store.list_queue("tiki", status="completed")
             self.assertEqual(len(done), 2)
             self.assertTrue(all(d["status"] == "done" for d in done))
+            self.assertIn("⏱️", done[0]["last_result"])
+            self.assertIn("elapsed_text", res)
+
+    def test_periodic_parquet_sync_and_sync_all_platforms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PlatformParquetStore(output_dir=Path(tmp))
+
+            def fake_pages(job, cursor, **options):
+                yield [_tiki_event("100", 1, 1700000100), _tiki_event("100", 2, 1700000200)], {"page": 2}, False
+                yield [_tiki_event("100", 3, 1700000300), _tiki_event("100", 4, 1700000400)], {"page": 3}, True
+
+            with patch("src.ingestion.source_pages.pages", side_effect=fake_pages), patch.object(
+                store, "sync_platform_parquet", wraps=store.sync_platform_parquet
+            ) as spy_sync:
+                res = crawl_single_target(
+                    store, "tiki", "100", limit=None, batch_size=2, sync_every=2, delay=0
+                )
+
+            # 2 lần định kỳ (sau lô 1 và lô 2) + 1 lần kết thúc link = 3 lần sync
+            self.assertGreaterEqual(spy_sync.call_count, 2)
+            self.assertGreaterEqual(res["elapsed_seconds"], 0.0)
+            all_res = store.sync_all_platforms(vacuum=True)
+            self.assertEqual(all_res["summary"]["total_rows"], 4)
+
+    def test_pause_keeps_item_in_pending_and_cleans_staging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PlatformParquetStore(output_dir=Path(tmp))
+            store.enqueue_url("tiki", "https://tiki.vn/a-p100.html")
+
+            page_calls = []
+
+            def fake_pages(job, cursor, **options):
+                page_calls.append(1)
+                yield [_tiki_event("100", 1, 1700000100)], {"page": 2}, False
+                page_calls.append(2)
+                yield [_tiki_event("100", 2, 1700000200)], {"page": 3}, True
+
+            # Giả lập người dùng bấm Pause ngay sau khi nhận trang 1
+            with patch("src.ingestion.source_pages.pages", side_effect=fake_pages):
+                res = run_platform_queue(
+                    store,
+                    "tiki",
+                    limit=None,
+                    batch_size=10,
+                    delay=0,
+                    pause_check=lambda: len(page_calls) >= 1,
+                )
+
+            self.assertTrue(res["paused"])
+            self.assertEqual(page_calls, [1])
+            self.assertEqual(res["total_inserted"], 1)
+            # Link vẫn phải nằm trong `pending` để bấm chạy lại là Resume tiếp!
+            pending = store.list_queue("tiki", status="pending")
+            self.assertEqual(len(pending), 1)
+            self.assertIn("tạm dừng", pending[0]["last_result"])
+            # Staging SQLite đã được dọn sạch sau khi sync sang Parquet, nhưng seen_ids vẫn giữ chống trùng
+            with store._connect() as conn:
+                staging_left = conn.execute("SELECT COUNT(*) FROM reviews").fetchone()[0]
+                seen_cnt = conn.execute("SELECT COUNT(*) FROM seen_ids").fetchone()[0]
+            self.assertEqual(staging_left, 0)
+            self.assertEqual(seen_cnt, 1)
 
 
 if __name__ == "__main__":

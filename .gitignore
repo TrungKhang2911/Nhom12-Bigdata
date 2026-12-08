@@ -3,6 +3,7 @@
 __pycache__/
 *.py[cod]
 .env
+.runtime_pids.json
 .pytest_cache/
 data/*
 !data/raw/

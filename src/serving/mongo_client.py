@@ -472,3 +472,211 @@ def upsert_daily_metrics(metrics, db=None):
         "upserted": result.upserted_count,
         "modified": result.modified_count,
     }
+
+
+def check_kafka_status(bootstrap_servers=None, timeout=1.5):
+    """Kiểm tra nhanh kết nối TCP tới Kafka Broker mà không làm treo giao diện."""
+    import socket
+
+    cfg = load_settings()
+    raw = bootstrap_servers or cfg.kafka_bootstrap_servers
+    first = raw.split(",")[0].strip()
+    if ":" in first:
+        host, port_s = first.rsplit(":", 1)
+        port = int(port_s)
+    else:
+        host, port = first, 9092
+
+    status = {"online": False, "broker": f"{host}:{port}", "topic": cfg.kafka_topic, "error": None}
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect((host, port))
+        status["online"] = True
+    except Exception as exc:
+        status["error"] = str(exc)
+    finally:
+        sock.close()
+    return status
+
+
+def check_mongo_status(timeout_ms=2000):
+    """Kiểm tra nhanh kết nối MongoDB, dung lượng đĩa/index và thống kê từng collection."""
+    cfg = load_settings()
+    status = {
+        "online": False,
+        "uri_masked": cfg.mongo_uri.split("@")[-1] if "@" in cfg.mongo_uri else cfg.mongo_uri,
+        "database": cfg.mongo_database,
+        "counts": {},
+        "storage": {},
+        "collections": [],
+        "error": None,
+    }
+    client = None
+    try:
+        client = MongoClient(cfg.mongo_uri, serverSelectionTimeoutMS=timeout_ms)
+        client.admin.command("ping")
+        db = client[cfg.mongo_database]
+        status["online"] = True
+        db_stats = db.command("dbStats", scale=1024 * 1024)
+        status["storage"] = {
+            "data_mb": round(float(db_stats.get("dataSize", 0)), 2),
+            "disk_mb": round(float(db_stats.get("storageSize", 0)), 2),
+            "index_mb": round(float(db_stats.get("indexSize", 0)), 2),
+            "total_disk_mb": round(
+                float(db_stats.get("storageSize", 0)) + float(db_stats.get("indexSize", 0)), 2
+            ),
+            "objects": int(db_stats.get("objects", 0)),
+        }
+        for col in ("entities", "reviews", "daily_metrics", "pipeline_runs", "rejected_records"):
+            cnt = int(db[col].estimated_document_count())
+            status["counts"][col] = cnt
+            try:
+                cs = db.command("collStats", col, scale=1024 * 1024)
+                status["collections"].append(
+                    {
+                        "Collection": col,
+                        "Số bản ghi": int(cs.get("count", cnt)),
+                        "Dữ liệu logic (MB)": round(float(cs.get("size", 0)), 2),
+                        "Chiếm đĩa nén (MB)": round(float(cs.get("storageSize", 0)), 2),
+                        "Index (MB)": round(float(cs.get("totalIndexSize", 0)), 2),
+                    }
+                )
+            except Exception:
+                status["collections"].append(
+                    {
+                        "Collection": col,
+                        "Số bản ghi": cnt,
+                        "Dữ liệu logic (MB)": 0.0,
+                        "Chiếm đĩa nén (MB)": 0.0,
+                        "Index (MB)": 0.0,
+                    }
+                )
+    except Exception as exc:
+        status["error"] = str(exc)
+    finally:
+        if client is not None:
+            client.close()
+    return status
+
+
+def upsert_entity_scorecards(scorecards, aspect_map=None, settings=None, db=None):
+    """Cập nhật hồ sơ đánh giá toàn diện (NLP Scorecard + 8 Khía cạnh + Chu kỳ Adaptive Streaming) vào `entities`."""
+    if not scorecards:
+        return {"total": 0, "upserted": 0, "modified": 0}
+
+    cfg = settings or load_settings()
+    db = db if db is not None else _get_db()
+    now = _now()
+    aspect_map = aspect_map or {}
+    ops = []
+
+    for sc in scorecards:
+        entity_key = sc["entity_key"]
+        total_reviews = int(sc.get("total_reviews") or 0)
+        recent_30d = int(sc.get("recent_30d_reviews") or 0)
+        sched = cfg.compute_velocity_adaptive_schedule(
+            total_reviews=total_reviews,
+            recent_30d_reviews=recent_30d,
+            first_review_time=sc.get("first_review_time"),
+            last_review_time=sc.get("last_review_time"),
+            now_utc=now,
+        )
+
+        set_fields = {
+            "source_domain": sc["source_domain"],
+            "country": sc.get("country") or "vn",
+            "item_id": sc["item_id"],
+            "domain_type": sc.get("domain_type") or "mobile_app",
+            "scorecard": {
+                "total_reviews": total_reviews,
+                "recent_30d_reviews": recent_30d,
+                "valid_reviews": int(sc.get("valid_reviews") or 0),
+                "noise_reviews": int(sc.get("noise_reviews") or 0),
+                "empty_reviews": int(sc.get("empty_reviews") or 0),
+                "emoji_reviews": int(sc.get("emoji_reviews") or 0),
+                "spam_reviews": int(sc.get("spam_reviews") or 0),
+                "off_topic_reviews": int(sc.get("off_topic_reviews") or 0),
+                "avg_rating": round(float(sc.get("avg_rating") or 0.0), 2),
+                "avg_sentiment_score": round(float(sc.get("avg_sentiment_score") or 0.5), 4),
+                "pos_count": int(sc.get("pos_count") or 0),
+                "neu_count": int(sc.get("neu_count") or 0),
+                "neg_count": int(sc.get("neg_count") or 0),
+                "pos_pct": round(float(sc.get("pos_pct") or 0.0), 2),
+                "neu_pct": round(float(sc.get("neu_pct") or 0.0), 2),
+                "neg_pct": round(float(sc.get("neg_pct") or 0.0), 2),
+                "rating_sentiment_gap": round(float(sc.get("rating_sentiment_gap") or 0.0), 2),
+                "trust_score": round(float(sc.get("trust_score") or 0.0), 1),
+                "first_review_time": sc.get("first_review_time"),
+                "last_review_time": sc.get("last_review_time"),
+            },
+            "aspects": aspect_map.get(entity_key, []),
+            "streaming.adaptive_interval_minutes": sched["interval_minutes"],
+            "streaming.reviews_per_day": sched["reviews_per_day"],
+            "streaming.days_since_last_review": sched["days_since_last_review"],
+            "streaming.tier": sched["tier"],
+            "last_seen_at": now,
+        }
+        if sc.get("item_name"):
+            set_fields["item_name"] = sc["item_name"]
+        if sc.get("category"):
+            set_fields["category"] = sc["category"]
+        if sc.get("brand_or_developer"):
+            set_fields["brand_or_developer"] = sc["brand_or_developer"]
+
+        ops.append(
+            UpdateOne(
+                {"_id": entity_key},
+                {
+                    "$set": set_fields,
+                    "$setOnInsert": {"first_seen_at": now},
+                },
+                upsert=True,
+            )
+        )
+
+    result = db.entities.bulk_write(ops, ordered=False)
+    return {
+        "total": len(ops),
+        "upserted": result.upserted_count,
+        "modified": result.modified_count,
+    }
+
+
+def bulk_upsert_silver_reviews(review_docs, batch_size=2500, run_id=None, db=None):
+    """Upsert theo lô lớn các bình luận từ tầng Silver vào MongoDB `reviews` (tối ưu tốc độ cao)."""
+    if not review_docs:
+        return {"processed": 0, "upserted": 0, "modified": 0}
+
+    db = db if db is not None else _get_db()
+    now = _now()
+    total_processed = 0
+    total_upserted = 0
+    total_modified = 0
+
+    for start in range(0, len(review_docs), batch_size):
+        chunk = review_docs[start : start + batch_size]
+        ops = []
+        for doc in chunk:
+            rec_id = doc.get("_id") or doc.get("record_id")
+            if not rec_id:
+                continue
+            payload = {k: v for k, v in doc.items() if k != "record_id"}
+            payload["_id"] = rec_id
+            payload["processed_at"] = now
+            if run_id:
+                payload["processing_run_id"] = run_id
+            ops.append(UpdateOne({"_id": rec_id}, {"$set": payload}, upsert=True))
+
+        if ops:
+            res = db.reviews.bulk_write(ops, ordered=False)
+            total_processed += len(ops)
+            total_upserted += res.upserted_count
+            total_modified += res.modified_count
+
+    return {
+        "processed": total_processed,
+        "upserted": total_upserted,
+        "modified": total_modified,
+    }
+

@@ -823,7 +823,17 @@ class SentimentNLPPipeline:
 
         ratings = out_df[rating_col] if rating_col in out_df.columns else [None] * len(out_df)
         sources = out_df["source_domain"] if "source_domain" in out_df.columns else [None] * len(out_df)
-        app_jsons = out_df["app_json"] if "app_json" in out_df.columns else [None] * len(out_df)
+        if "app_json" in out_df.columns:
+            app_jsons = out_df["app_json"]
+        elif "item_name" in out_df.columns or "category" in out_df.columns:
+            names = out_df["item_name"] if "item_name" in out_df.columns else [None] * len(out_df)
+            cats = out_df["category"] if "category" in out_df.columns else [None] * len(out_df)
+            app_jsons = [
+                json.dumps({"title": "" if pd.isna(n) else str(n), "genre": "" if pd.isna(c) else str(c)}, ensure_ascii=False)
+                for n, c in zip(names, cats)
+            ]
+        else:
+            app_jsons = [None] * len(out_df)
 
         results = [
             self.analyze_review(txt, rt, src, aj)

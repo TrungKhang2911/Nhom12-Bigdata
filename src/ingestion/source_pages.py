@@ -11,9 +11,10 @@ from src.ingestion.shopee_crawler import pages as shopee_pages
 from src.ingestion.tiki_crawler import pages as tiki_pages
 
 
-def google_pages(job, cursor, *, delay, attempts, timeout):
+def google_pages(job, cursor, *, delay, attempts, timeout, transport=None):
     app_id, country, language = job['app_id'], job['country'], job['language']
-    metadata = retry(lambda: call('app', app_id, {'country': country, 'lang': language}, timeout), attempts)
+    request = transport or call
+    metadata = retry(lambda: request('app', app_id, {'country': country, 'lang': language}, timeout), attempts)
     marker = cursor.get('token')
     seen = {marker} if marker else set()
     while True:
@@ -22,7 +23,7 @@ def google_pages(job, cursor, *, delay, attempts, timeout):
         token = _ContinuationToken(marker, language, country, Sort.NEWEST, 199, None) if marker else None
         kwargs = {'country': country, 'lang': language, 'sort': Sort.NEWEST,
                   'count': 199, 'continuation_token': token}
-        batch, token = retry(lambda: call('reviews', app_id, kwargs, timeout), attempts)
+        batch, token = retry(lambda: request('reviews', app_id, kwargs, timeout), attempts)
         if not isinstance(batch, list) or any(not isinstance(row, dict) for row in batch):
             raise ValueError('Unexpected Google review page')
         next_marker = getattr(token, 'token', None)

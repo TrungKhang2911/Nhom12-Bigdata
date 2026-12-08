@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 import pandas as pd
+from src.ingestion.file_io import atomic_json, replace_with_retry
 
 DEFAULT_OUTPUT_DIR = Path("data/crawled")
 
@@ -535,11 +536,12 @@ class PlatformParquetStore:
 
             total_for_item = conn.execute(
                 """
-                SELECT COUNT(*) FROM (
-                    SELECT record_id FROM seen_ids WHERE source_domain = ? AND item_id = ?
-                    UNION
-                    SELECT record_id FROM reviews WHERE source_domain = ? AND item_id = ?
-                )
+                SELECT
+                    (SELECT COUNT(*) FROM seen_ids WHERE source_domain = ? AND item_id = ?)
+                    +
+                    (SELECT COUNT(*) FROM reviews r
+                     WHERE r.source_domain = ? AND r.item_id = ?
+                       AND NOT EXISTS (SELECT 1 FROM seen_ids s WHERE s.record_id = r.record_id))
                 """,
                 (source, str(item_id), source, str(item_id)),
             ).fetchone()[0]
@@ -612,6 +614,18 @@ class PlatformParquetStore:
             )
 
         target = self.parquet_path(source)
+        if df_staging.empty and target.exists():
+            # A pause/final sync with no pending rows needs no full-file rewrite.
+            import pyarrow.parquet as pq
+            row_count = pq.ParquetFile(target).metadata.num_rows
+            summary = self.update_catalog_summary()["platforms"][source]
+            return {
+                "source_domain": source,
+                "path": str(target),
+                "row_count": int(row_count),
+                "item_count": summary["item_count"],
+                "size_mb": round(target.stat().st_size / (1024 * 1024), 3),
+            }
         frames: List[pd.DataFrame] = []
         if target.exists():
             try:
@@ -639,7 +653,7 @@ class PlatformParquetStore:
 
         tmp_path = target.with_suffix(".parquet.tmp")
         df.to_parquet(tmp_path, index=False, compression="snappy")
-        tmp_path.replace(target)
+        replace_with_retry(tmp_path, target)
 
         if cleanup_staging and not df_staging.empty:
             with self._connect() as conn:
@@ -774,9 +788,7 @@ class PlatformParquetStore:
             "platforms": platforms,
         }
 
-        tmp = self.summary_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.summary_path)
+        atomic_json(self.summary_path, summary)
         return summary
 
     def load_catalog_summary(self) -> Dict[str, Any]:

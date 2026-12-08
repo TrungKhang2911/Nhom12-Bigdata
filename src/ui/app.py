@@ -44,6 +44,26 @@ def _default_bg_state() -> dict:
     }
 
 
+def _external_crawler_running(folder):
+    lock_path = Path(folder) / '.google_play_runner.lock'
+    if not lock_path.exists():
+        return False
+    import os
+    with lock_path.open('r+b') as handle:
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(handle, fcntl.LOCK_UN)
+        except OSError:
+            return True
+    return False
+
+
 def main():
     st.set_page_config(
         page_title="Nhóm 12 — Công cụ Crawl Dữ liệu Đa Nền Tảng",
@@ -52,6 +72,11 @@ def main():
     )
 
     # Khởi tạo trạng thái luồng crawl nền (để nút ⏸️ Tạm dừng hoạt động mượt)
+    if st.query_params.get('view') == 'stats':
+        from src.ui.crawl_stats import render_stats
+        render_stats(ROOT_DIR / 'data' / 'crawled')
+        return
+
     if "bg_crawl" not in st.session_state:
         st.session_state["bg_crawl"] = _default_bg_state()
 
@@ -60,12 +85,14 @@ def main():
     if bg["running"] and not is_running:
         bg["running"] = False
 
+    external_running = _external_crawler_running(ROOT_DIR / DEFAULT_OUTPUT_DIR)
+
     with st.sidebar:
         st.header("⚙️ Cấu hình lưu trữ")
         output_dir = st.text_input(
             "Thư mục chứa file Parquet",
-            value=str(DEFAULT_OUTPUT_DIR),
-            disabled=is_running,
+            value=str(ROOT_DIR / DEFAULT_OUTPUT_DIR),
+            disabled=is_running or external_running,
             help="Mỗi nền tảng được lưu thành đúng 1 file: tiki.parquet, google_play.parquet, app_store.parquet.",
         )
         batch_size = st.number_input(
@@ -74,7 +101,7 @@ def main():
             max_value=1000,
             value=200,
             step=50,
-            disabled=is_running,
+            disabled=is_running or external_running,
             help="Cứ cào đủ số review này sẽ ghi ngay vào checkpoint SQLite để tránh mất dữ liệu khi rớt mạng.",
         )
         sync_every = st.number_input(
@@ -83,7 +110,7 @@ def main():
             max_value=100000,
             value=5000,
             step=1000,
-            disabled=is_running,
+            disabled=is_running or external_running,
             help="Tự động xuất, sắp xếp lại file .parquet và dọn gọn SQLite staging định kỳ khi crawl app lớn.",
         )
         st.divider()
@@ -109,8 +136,9 @@ def main():
             platform = st.selectbox(
                 "1. Chọn nền tảng",
                 options=["tiki", "google_play", "app_store"],
+                index=1,
                 format_func=lambda k: PLATFORM_LABELS[k],
-                disabled=is_running,
+                disabled=is_running or external_running,
             )
 
             # Form thêm từng link vào hàng đợi
@@ -120,14 +148,14 @@ def main():
                     new_url = st.text_input(
                         "2. Nhập 1 URL sản phẩm / ứng dụng (hoặc ID) để thêm vào hàng đợi",
                         placeholder=PLATFORM_EXAMPLES[platform],
-                        disabled=is_running,
+                        disabled=is_running or external_running,
                     )
                 with fc2:
                     country = st.text_input("Quốc gia", value="vn", max_chars=2, disabled=is_running)
                 with fc3:
                     language = st.text_input("Ngôn ngữ", value="vi", max_chars=5, disabled=is_running)
 
-                add_submitted = st.form_submit_button("➕ Thêm vào hàng đợi", disabled=is_running, use_container_width=True)
+                add_submitted = st.form_submit_button("➕ Thêm vào hàng đợi", disabled=is_running or external_running, use_container_width=True)
                 if add_submitted:
                     try:
                         added = store.enqueue_url(
@@ -151,7 +179,7 @@ def main():
                     qc2.markdown(f"`{item['item_id']}`" + (f" — {item['item_name']}" if item.get("item_name") else ""))
                     extra_note = f" | {item['last_result']}" if item.get("last_result") else ""
                     qc3.caption(f"{item['url']}{extra_note}")
-                    if qc4.button("🗑️", key=f"del_q_{item['queue_id']}", disabled=is_running, help="Xóa khỏi hàng đợi"):
+                    if qc4.button("🗑️", key=f"del_q_{item['queue_id']}", disabled=is_running or external_running, help="Xóa khỏi hàng đợi"):
                         store.remove_queue_item(item["queue_id"])
                         st.rerun()
             else:
@@ -170,7 +198,7 @@ def main():
                         if m == "resume"
                         else "⚡ Cập nhật mới nhất (Early-Stop)"
                     ),
-                    disabled=is_running,
+                    disabled=is_running or external_running,
                 )
                 early_stop_pages = 2
                 if crawl_mode == "catchup":
@@ -181,7 +209,7 @@ def main():
                             max_value=20,
                             value=2,
                             step=1,
-                            disabled=is_running,
+                            disabled=is_running or external_running,
                         )
                     )
             with opt2:
@@ -193,7 +221,7 @@ def main():
                         "size": "💾 Giới hạn dung lượng (MB)",
                         "unlimited": "♾️ Không giới hạn",
                     }[m],
-                    disabled=is_running,
+                    disabled=is_running or external_running,
                 )
                 limit_val = None
                 max_mb_val = None
@@ -205,7 +233,7 @@ def main():
                             max_value=500000,
                             value=200,
                             step=100,
-                            disabled=is_running,
+                            disabled=is_running or external_running,
                         )
                     )
                 elif limit_mode == "size":
@@ -216,7 +244,7 @@ def main():
                             max_value=5000.0,
                             value=5.0,
                             step=1.0,
-                            disabled=is_running,
+                            disabled=is_running or external_running,
                         )
                     )
 
@@ -226,14 +254,14 @@ def main():
                 max_value=5.0,
                 value=0.5,
                 step=0.1,
-                disabled=is_running,
+                disabled=is_running or external_running,
             )
 
             btn_run_col, btn_pause_col, btn_clear_col = st.columns([2.5, 1.3, 1.2])
             run_queue_btn = btn_run_col.button(
                 f"🚀 Chạy hàng đợi ({len(pending_items)} link)",
                 type="primary",
-                disabled=(len(pending_items) == 0 or is_running),
+                disabled=(len(pending_items) == 0 or is_running or external_running),
                 use_container_width=True,
             )
             pause_btn = btn_pause_col.button(
@@ -243,7 +271,7 @@ def main():
             )
             if btn_clear_col.button(
                 "🧹 Xóa hàng đợi",
-                disabled=(len(pending_items) == 0 or is_running),
+                disabled=(len(pending_items) == 0 or is_running or external_running),
                 use_container_width=True,
             ):
                 store.clear_queue(platform, status="pending")
@@ -347,7 +375,7 @@ def main():
             if hd_done2.button(
                 "🗑️ Xóa lịch sử",
                 key=f"clear_done_{platform}",
-                disabled=(len(done_items) == 0 or is_running),
+                disabled=(len(done_items) == 0 or is_running or external_running),
                 use_container_width=True,
             ):
                 store.clear_queue(platform, status="completed")
@@ -360,7 +388,7 @@ def main():
                     dc1.markdown(f"**{badge}**")
                     dc2.markdown(f"`{item['item_id']}`" + (f" — {item['item_name']}" if item.get("item_name") else ""))
                     dc3.caption(f"{item.get('last_result') or ''} • {item.get('finished_at') or ''}")
-                    if dc4.button("🔁 Crawl lại", key=f"requeue_{item['queue_id']}", disabled=is_running, help="Đưa lại vào hàng đợi"):
+                    if dc4.button("🔁 Crawl lại", key=f"requeue_{item['queue_id']}", disabled=is_running or external_running, help="Đưa lại vào hàng đợi"):
                         store.requeue_item(item["queue_id"])
                         st.rerun()
             else:
@@ -388,14 +416,25 @@ def main():
     # TAB 2: QUẢN LÝ FILE PARQUET, THỐNG KÊ SẢN PHẨM & CHECKPOINT
     # ============================================================================
     with tab_files:
-        b_col1, b_col2 = st.columns(2)
+        b_col1, b_col2, b_col3 = st.columns(3)
         sync_now = b_col1.button(
             "💾 Đồng bộ Parquet & Dọn gọn Checkpoint",
             type="primary",
-            disabled=is_running,
+            disabled=is_running or external_running,
             use_container_width=True,
         )
-        recalc_only = b_col2.button("🔄 Tính lại file thống kê", disabled=is_running, use_container_width=True)
+        recalc_only = b_col2.button("🔄 Tính lại file thống kê", disabled=is_running or external_running, use_container_width=True)
+
+        if b_col3.button('🔄 Làm mới màn hình', use_container_width=True):
+            st.rerun()
+        if external_running:
+            from src.ui.crawl_stats import read_stats
+            live_data = read_stats(Path(output_dir))
+            st.info(
+                f"Google Play đang crawl nền: {live_data['total_reviews']:,} review đã thu; "
+                f"{live_data['pending']:,} review đang chờ đồng bộ. "
+                "Các nút ghi dữ liệu tạm khóa trong lúc job chạy."
+            )
 
         if sync_now:
             with st.spinner("Đang xuất, sắp xếp lại file .parquet và thu gọn checkpoint.sqlite3..."):

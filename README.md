@@ -108,3 +108,128 @@ Cả 3 file `.parquet` đều có chung đúng **17 cột** sau, khớp sẵn đ
 ```powershell
 .\.venv\Scripts\python.exe -m unittest tests/test_platform_crawler.py tests/test_tiki.py tests/test_collection.py -v
 ```
+
+## 8. Google Play: crawl nhieu app tren may Windows
+
+Lenh duoi day dung schema 17 cot va checkpoint cua nhom. Lay tron tung trang
+truoc khi chuyen app de khong bo sot phan cuoi trang khi resume.
+
+```powershell
+# Chay nen toi da 8 gio; 135 app ung vien ban dau, tim them toi da 250 app.
+.\start_google_play_crawl.ps1 -Hours 8 -MaxApps 250
+
+# Theo doi tien do (Ctrl+C chi dong lenh xem log).
+Get-Content .\data\crawled\google_play_crawl.log -Tail 20 -Wait
+
+# Dung an toan sau trang hien tai. Chay lai lenh start de tiep tuc.
+.\stop_google_play_crawl.ps1
+```
+
+Khong chay dong thoi crawler UI va lenh nay tren cung thu muc dau ra.
+May can con bat va ket noi Internet; sleep/tat may lam dung viec crawl.
+135/250 la so app ung vien, khong phai cam ket so app lay duoc review.
+App khong kha dung, loi va nguon tra het duoc ghi trong `data/crawled/google_play_run.json`.
+Cac moc theo tung app: 199, 995, 4.975, 19.900 review phan biet; co the vuot moc
+nho do luon luu het trang. Tu dung khi het 8 gio, het cac moc hoac con duoi 5 GB dia.
+Ngon ngu/khu vuc yeu cau la vi/vn, khong phai ket qua nhan dien ngon ngu tung review.
+
+File ban giao: `data/crawled/google_play.parquet`.
+Bao cao thong ke: `data/crawled/catalog_summary.json`.
+Giu `data/crawled/.state/` de resume; khong can dua checkpoint len Kaggle.
+Cac file du lieu nam trong thu muc da duoc gitignore.
+Script start uu tien Python 3.11 da co tai `../.venv311/Scripts/python.exe`,
+neu khong co thi dung `.venv/Scripts/python.exe` cua repo nay.
+
+### Chay den khi Parquet dat it nhat 1 GiB
+
+```powershell
+.\start_google_play_crawl.ps1 -Hours 0 -TargetGB 1 -MaxApps 250 -SyncEvery 25000
+```
+
+`Hours 0` trong che do nay bo gioi han thoi gian. Chi tieu review/app tu tang
+qua cac moc ban dau cho den khi file `google_play.parquet` dat 1.073.741.824 byte.
+Tu dong dong bo sau moi 25.000 review moi trong mot app va khi ket thuc app.
+Co the dung an toan bang `stop_google_play_crawl.ps1`; checkpoint van duoc giu.
+Trang thai `size_target_reached` moi xac nhan da du kich thuoc file thuc te.
+Neu cac nguon tra het/loi truoc moc nay, bao cao ghi ro chua dat muc tieu.
+
+### Che do tang toc Google Play
+
+```powershell
+.\start_google_play_crawl.ps1 -Hours 0 -TargetGB 1 -MaxApps 250 -SyncEvery 25000 -Fast -Delay 0.5 -Targets 19900
+```
+
+`Fast` tai su dung worker rieng cho moi app thay vi tao process moi tren tung trang.
+Moi request van co timeout; worker loi timeout duoc huy va tao lai khi retry.
+Do tre 0,5 giay, van 199 review/trang, checkpoint tung trang va giu nguyen schema.
+`Targets 19900` bo cac moc nho da hoan thanh; cac vong sau tu tang khi chua dat 1 GiB.
+Cac app loi metadata ma chua luu du lieu khong lam ghi lai toan bo file Parquet.
+
+### Tai song song 3 app (tu 05/12)
+
+```powershell
+.\start_google_play_crawl.ps1 -Hours 0 -TargetGB 1 -MaxApps 250 -SyncEvery 100000 -Fast -Delay 0.5 -Targets 79600 -Workers 3
+```
+
+Moi app co worker tai rieng; viec ghi checkpoint va xuat Parquet dung chung mot khoa,
+khong cho phep xoa staging trong khi app khac dang ghi. Checkpoint van luu tron tung
+trang. Parquet dong bo khi tong staging dat 100.000 review moi, ket thuc vong, hoac
+dung an toan; khong nhat thiet cap nhat sau tung app nhu che do tuan tu.
+Dung bang `stop_google_play_crawl.ps1`; job cho cac trang dang tai xong roi dong bo file.
+`Workers 1` quay ve che do tuan tu. Dau ra van 1 file Parquet voi 17 cot va chong trung ID.
+
+
+### Ưu tiên đa dạng app, không giới hạn tổng review/app (06/12)
+
+Chế độ mới tìm app bằng nhiều nhóm từ khóa trong khi 3 worker tải review.
+App chưa có dữ liệu được lấy trang đầu trước; các lượt tiếp theo tải tiếp từ
+checkpoint. PagesPerTurn chỉ là số trang trong một lượt luân phiên, không phải
+trần review/app. Dữ liệu cũ tiếp tục được giữ trong cùng Parquet và checkpoint.
+
+    # Máy Sơn: chạy tối đa 8 giờ, không đặt trần số app ứng viên.
+    .\start_google_play_diverse.ps1 -Hours 8 -Worker son
+
+    # Máy teammate: cùng mã nguồn và cùng assignments.json, dữ liệu lưu trên máy riêng.
+    .\start_google_play_diverse.ps1 -Hours 8 -Worker teammate
+
+    # Theo dõi và dừng an toàn như trước.
+    Get-Content .\data\crawled\google_play_crawl.log -Tail 20 -Wait
+    .\stop_google_play_crawl.ps1
+
+Cấu hình phân công: data/handoff/google-play-diverse-2026-12-06/assignments.json.
+250 app cũ giữ cho Sơn, 30 app đã giao giữ cho teammate. App mới được giao bằng
+SHA-256 của app_id, chia theo số người trong cùng cấu hình; hai máy không cần
+liên lạc trực tiếp. Giữ nguyên cấu hình và dùng đúng Worker khi resume.
+Không chạy crawler UI, runner cũ và runner mới đồng thời trên cùng thư mục.
+
+Tìm kiếm có checkpoint riêng google_play_diverse_state.json; từ khóa thành công
+không bị lặp lại khi khởi động lại, từ khóa lỗi có thể thử lại vào lần chạy sau.
+Bộ từ khóa hữu hạn không bảo đảm tìm được toàn bộ Google Play; có thể bổ sung bằng
+python -m src.ingestion.google_play_diverse --queries-file ...
+MaxApps 0 bỏ trần ứng viên; Hours 0 chạy đến khi dừng hoặc nguồn đã hết.
+Tham số review vẫn là country=vn, language=vi, không đổi thị trường để tăng số.
+
+Gói gửi teammate mới: data/handoff/google-play-diverse-2026-12-06.zip.
+Gộp Parquet bằng unionByName và dropDuplicates(["record_id"]); không ghi đè
+file của nhau hoặc gộp checkpoint giữa hai máy.
+
+Runner diverse now requests Windows to stay awake while it runs; the screen may turn off normally. Use -Hours 0 for no time limit. Keep AC power connected and the laptop lid open. Stopping the runner releases its keep-awake request.
+
+
+### Khôi phục khi crawler thoát do lỗi
+
+Runner diverse hiện được tiến trình giám sát quản lý mặc định. Nếu crawler
+thoát bất thường, tiến trình giám sát thử chạy lại sau 10 giây và tăng khoảng
+chờ khi lỗi lặp lại (tối đa 5 phút). Dữ liệu tiếp tục từ checkpoint hiện có.
+Yêu cầu chống ngủ được giữ cả trong khoảng chờ khởi động lại.
+
+    .\start_google_play_diverse.ps1 -Hours 0 -Worker son
+
+STOP chủ động, nguồn đã hết, dung lượng đĩa còn dưới 5 GB hoặc hết ngân sách giờ
+vẫn được tôn trọng. Xung đột writer/cấu hình không được tự động bỏ qua.
+Chế độ này không tự chạy lại sau khi Windows khởi động lại.
+
+Theo dõi thêm data/crawled/google_play_supervisor.json và
+data/crawled/google_play_supervisor.log. Lỗi khóa file tạm thời của Windows
+được thử lại khi công bố JSON/Parquet; JSON cũ được giữ đến khi thay thế thành công.
+Dùng -NoWatchdog chỉ khi cần chạy runner trực tiếp để chẩn đoán.

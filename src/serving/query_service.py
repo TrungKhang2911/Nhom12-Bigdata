@@ -95,6 +95,7 @@ def search_apps(
     query: str = "",
     source_domain: Optional[str] = None,
     category: Optional[str] = None,
+    cluster_code: Optional[str] = None,
     min_reviews: int = 0,
     sort_by: str = "total_reviews",
     limit: int = 200,
@@ -108,6 +109,8 @@ def search_apps(
         flt["source_domain"] = source_domain
     if category and category != "all":
         flt["category"] = category
+    if cluster_code and cluster_code != "all":
+        flt["data_mining.persona.cluster_code"] = cluster_code
     if min_reviews > 0:
         flt["scorecard.total_reviews"] = {"$gte": int(min_reviews)}
 
@@ -237,3 +240,85 @@ def get_streaming_activity_summary(limit_reviews: int = 30, db=None) -> Dict[str
         "last_batch_run": batch_runs[0] if batch_runs else None,
         "recent_stream_reviews": recent_stream_reviews,
     }
+
+
+def get_persona_cluster_summary(db=None) -> List[Dict[str, Any]]:
+    """Tổng hợp thống kê các cụm chân dung ứng dụng (K-Means) từ `entities.data_mining.persona`."""
+    db = db if db is not None else _get_db()
+    if hasattr(db.entities, "aggregate"):
+        rows = list(
+            db.entities.aggregate(
+                [
+                    {"$match": {"data_mining.persona.cluster_code": {"$exists": True}}},
+                    {
+                        "$group": {
+                            "_id": "$data_mining.persona.cluster_code",
+                            "cluster_id": {"$first": "$data_mining.persona.cluster_id"},
+                            "cluster_label": {"$first": "$data_mining.persona.cluster_label"},
+                            "app_count": {"$sum": 1},
+                            "avg_rating": {"$avg": {"$ifNull": ["$scorecard.avg_rating", 0.0]}},
+                            "avg_trust_score": {"$avg": {"$ifNull": ["$scorecard.trust_score", 0.0]}},
+                            "avg_pos_pct": {"$avg": {"$ifNull": ["$scorecard.pos_pct", 0.0]}},
+                            "avg_neg_pct": {"$avg": {"$ifNull": ["$scorecard.neg_pct", 0.0]}},
+                        }
+                    },
+                    {"$sort": {"app_count": -1}},
+                ]
+            )
+        )
+        return [
+            {
+                "cluster_id": int(r.get("cluster_id", -1)),
+                "cluster_code": str(r.get("_id") or ""),
+                "cluster_label": str(r.get("cluster_label") or ""),
+                "app_count": int(r.get("app_count", 0)),
+                "avg_rating": round(float(r.get("avg_rating") or 0.0), 2),
+                "avg_trust_score": round(float(r.get("avg_trust_score") or 0.0), 1),
+                "avg_pos_pct": round(float(r.get("avg_pos_pct") or 0.0), 1),
+                "avg_neg_pct": round(float(r.get("avg_neg_pct") or 0.0), 1),
+            }
+            for r in rows
+        ]
+
+    # Fallback cho mock DB trong unit test
+    buckets: Dict[str, List[Dict[str, Any]]] = {}
+    for doc in db.entities.find({"data_mining.persona.cluster_code": {"$exists": True}}):
+        p = (doc.get("data_mining") or {}).get("persona") or {}
+        code = str(p.get("cluster_code") or "")
+        if code:
+            buckets.setdefault(code, []).append(doc)
+
+    summary = []
+    for code, docs in buckets.items():
+        first_p = (docs[0].get("data_mining") or {}).get("persona") or {}
+        cnt = max(len(docs), 1)
+        summary.append(
+            {
+                "cluster_id": int(first_p.get("cluster_id", -1)),
+                "cluster_code": code,
+                "cluster_label": str(first_p.get("cluster_label") or ""),
+                "app_count": len(docs),
+                "avg_rating": round(sum(float((d.get("scorecard") or {}).get("avg_rating") or 0.0) for d in docs) / cnt, 2),
+                "avg_trust_score": round(sum(float((d.get("scorecard") or {}).get("trust_score") or 0.0) for d in docs) / cnt, 1),
+                "avg_pos_pct": round(sum(float((d.get("scorecard") or {}).get("pos_pct") or 0.0) for d in docs) / cnt, 1),
+                "avg_neg_pct": round(sum(float((d.get("scorecard") or {}).get("neg_pct") or 0.0) for d in docs) / cnt, 1),
+            }
+        )
+    summary.sort(key=lambda x: x["app_count"], reverse=True)
+    return summary
+
+
+def get_recent_anomaly_alerts(limit: int = 30, db=None) -> List[Dict[str, Any]]:
+    """Lấy danh sách các ứng dụng phát hiện bão bình luận tiêu cực (Anomaly Detection)."""
+    db = db if db is not None else _get_db()
+    docs = list(
+        db.entities.find({"data_mining.anomaly_summary.anomaly_days_count": {"$gt": 0}})
+        .sort(
+            [
+                ("data_mining.anomaly_summary.latest_anomaly_date", DESCENDING),
+                ("data_mining.anomaly_summary.max_zscore", DESCENDING),
+            ]
+        )
+        .limit(int(limit))
+    )
+    return docs

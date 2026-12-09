@@ -36,6 +36,8 @@ from src.serving.mongo_client import _get_db, check_mongo_status, strip_vietname
 from src.serving.query_service import (
     get_app_daily_timeline,
     get_app_detail,
+    get_persona_cluster_summary,
+    get_recent_anomaly_alerts,
     get_system_overview,
 )
 
@@ -179,6 +181,10 @@ def _format_app_card(doc: Dict[str, Any]) -> Dict[str, Any]:
         verdict = "warning"
         verdict_label = "Cảnh báo nhiều phàn nàn"
 
+    dm = doc.get("data_mining") or {}
+    persona = _serialize(dm.get("persona")) if dm.get("persona") else None
+    anomaly_summary = _serialize(dm.get("anomaly_summary")) if dm.get("anomaly_summary") else None
+
     return {
         "entity_key": str(doc.get("_id", "")),
         "source_domain": doc.get("source_domain", "google_play"),
@@ -189,6 +195,8 @@ def _format_app_card(doc: Dict[str, Any]) -> Dict[str, Any]:
         "country": doc.get("country") or "vn",
         "verdict": verdict,
         "verdict_label": verdict_label,
+        "persona": persona,
+        "anomaly_summary": anomaly_summary,
         "scorecard": {
             "total_reviews": int(sc.get("total_reviews", 0)),
             "valid_reviews": int(sc.get("valid_reviews", 0)),
@@ -300,6 +308,7 @@ def api_list_apps(
     q: str = Query("", max_length=100, description="Từ khóa tìm tên app, package ID, nhà phát triển hoặc thể loại"),
     source_domain: str = Query("all", description="google_play | app_store | tiki | all"),
     category: str = Query("all", description="Tên thể loại hoặc all"),
+    cluster_code: str = Query("all", description="Mã cụm K-Means (VD: trusted_stable, high_complaint_risk) hoặc all"),
     min_reviews: int = Query(0, ge=0),
     sort_by: str = Query("total_reviews", description="total_reviews | trust_score | pos_pct | neg_pct | avg_rating | gap"),
     page: int = Query(1, ge=1),
@@ -312,6 +321,8 @@ def api_list_apps(
         flt["source_domain"] = source_domain
     if category and category != "all":
         flt["category"] = category
+    if cluster_code and cluster_code != "all":
+        flt["data_mining.persona.cluster_code"] = cluster_code
     if min_reviews > 0:
         flt["scorecard.total_reviews"] = {"$gte": int(min_reviews)}
 
@@ -363,11 +374,14 @@ def api_app_detail(entity_key: str) -> Dict[str, Any]:
     card = _format_app_card(doc)
     aspects = _serialize(doc.get("aspects") or [])
     pros_cons = _extract_pros_cons(aspects)
+    dm = doc.get("data_mining") or {}
     return {
         **card,
         "aspects": aspects,
         "pros": pros_cons["pros"],
         "cons": pros_cons["cons"],
+        "top_pos_phrases": _serialize(dm.get("top_pos_phrases") or []),
+        "top_neg_phrases": _serialize(dm.get("top_neg_phrases") or []),
     }
 
 
@@ -411,6 +425,7 @@ def api_app_timeline(
         r["cum_pos_pct"] = round(cum_pos * 100.0 / denom, 1)
         r["cum_neg_pct"] = round(cum_neg * 100.0 / denom, 1)
         r["cum_avg_rating"] = round(cum_rating_sum / max(cum_reviews, 1), 2)
+        r["is_anomaly"] = bool(r.get("is_anomaly", False))
         enriched.append(r)
 
     return {
@@ -500,6 +515,33 @@ def api_compare_apps(
         compared.append({**card, "aspects": aspects, "pros": pros_cons["pros"], "cons": pros_cons["cons"]})
 
     return {"count": len(compared), "apps": compared}
+
+
+# =====================================================================
+# 2B. DATA MINING INSIGHTS (K-MEANS CLUSTERS & ANOMALY ALERTS)
+# =====================================================================
+@app.get("/api/insights/clusters", tags=["Data Mining"])
+def api_persona_clusters() -> Dict[str, Any]:
+    """Trả về thống kê các cụm chân dung ứng dụng (K-Means App Persona Clustering)."""
+    cached = _cache_get("insights:clusters")
+    if cached is not None:
+        return cached
+    clusters = _serialize(get_persona_cluster_summary())
+    return _cache_set("insights:clusters", {"count": len(clusters), "clusters": clusters})
+
+
+@app.get("/api/insights/anomalies", tags=["Data Mining"])
+def api_anomaly_alerts(
+    limit: int = Query(30, ge=1, le=100, description="Số ứng dụng có cảnh báo bão tiêu cực mới nhất"),
+) -> Dict[str, Any]:
+    """Trả về danh sách ứng dụng phát hiện bão bình luận tiêu cực (Anomaly Detection)."""
+    cache_key = f"insights:anomalies:{limit}"
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
+    docs = get_recent_anomaly_alerts(limit=limit)
+    items = [_format_app_card(d) for d in docs]
+    return _cache_set(cache_key, {"count": len(items), "items": items})
 
 
 # =====================================================================

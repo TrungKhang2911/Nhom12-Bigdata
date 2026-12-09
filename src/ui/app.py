@@ -420,41 +420,111 @@ def _render_app_detail_tab() -> None:
         else:
             st.info("Chưa có dữ liệu bóc tách khía cạnh cho ứng dụng này.")
 
-    # Biểu đồ diễn biến theo thời gian
+    # Biểu đồ diễn biến theo thời gian (mặc định: Tích lũy mượt, có nút chuyển sang Theo ngày)
     st.subheader("📈 Diễn biến Lượng Đánh giá & Tỷ lệ Phàn nàn theo Thời gian")
     timeline = get_app_daily_timeline(chosen_key, limit_days=365)
     if timeline:
         tl_df = pd.DataFrame(timeline)
-        tl_df["neg_rate"] = (
-            tl_df["neg_count"] * 100.0 / tl_df["valid_count"].clip(lower=1)
-        ).round(1)
+        tl_mode = st.radio(
+            "Chế độ hiển thị biểu đồ",
+            options=["cumulative", "daily"],
+            format_func=lambda x: "📈 Tích lũy (Mượt, dễ nhìn xu hướng)" if x == "cumulative" else "📅 Chi tiết từng ngày",
+            horizontal=True,
+            key="app_timeline_mode",
+        )
         fig_tl = go.Figure()
-        fig_tl.add_trace(
-            go.Bar(
-                x=tl_df["date"],
-                y=tl_df["review_count"],
-                name="Tổng lượt đánh giá / ngày",
-                marker_color="#93c5fd",
-                yaxis="y1",
+        if tl_mode == "cumulative":
+            tl_df["cum_pos"] = tl_df["pos_count"].fillna(0).cumsum()
+            tl_df["cum_neu"] = tl_df["neu_count"].fillna(0).cumsum()
+            tl_df["cum_neg"] = tl_df["neg_count"].fillna(0).cumsum()
+            tl_df["cum_valid"] = tl_df["valid_count"].fillna(0).cumsum().clip(lower=1)
+            tl_df["cum_neg_rate"] = (tl_df["cum_neg"] * 100.0 / tl_df["cum_valid"]).round(1)
+
+            fig_tl.add_trace(
+                go.Scatter(
+                    x=tl_df["date"],
+                    y=tl_df["cum_pos"],
+                    name="Tích cực (tích lũy)",
+                    mode="lines",
+                    stackgroup="one",
+                    line=dict(width=0.5, color="#16a34a"),
+                    fillcolor="rgba(22, 163, 74, 0.35)",
+                    yaxis="y1",
+                )
             )
-        )
-        fig_tl.add_trace(
-            go.Scatter(
-                x=tl_df["date"],
-                y=tl_df["neg_rate"],
-                name="% Bình luận Tiêu cực (NLP)",
-                mode="lines+markers",
-                line=dict(color="#dc2626", width=2),
-                yaxis="y2",
+            fig_tl.add_trace(
+                go.Scatter(
+                    x=tl_df["date"],
+                    y=tl_df["cum_neu"],
+                    name="Trung tính (tích lũy)",
+                    mode="lines",
+                    stackgroup="one",
+                    line=dict(width=0.5, color="#eab308"),
+                    fillcolor="rgba(234, 179, 8, 0.35)",
+                    yaxis="y1",
+                )
             )
-        )
-        fig_tl.update_layout(
-            height=340,
-            margin=dict(l=10, r=10, t=20, b=10),
-            yaxis=dict(title="Số đánh giá / ngày"),
-            yaxis2=dict(title="% Tiêu cực", overlaying="y", side="right", range=[0, 100]),
-            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-        )
+            fig_tl.add_trace(
+                go.Scatter(
+                    x=tl_df["date"],
+                    y=tl_df["cum_neg"],
+                    name="Tiêu cực (tích lũy)",
+                    mode="lines",
+                    stackgroup="one",
+                    line=dict(width=0.5, color="#dc2626"),
+                    fillcolor="rgba(220, 38, 38, 0.35)",
+                    yaxis="y1",
+                )
+            )
+            fig_tl.add_trace(
+                go.Scatter(
+                    x=tl_df["date"],
+                    y=tl_df["cum_neg_rate"],
+                    name="% Tiêu cực tích lũy",
+                    mode="lines",
+                    line=dict(color="#991b1b", width=2.5),
+                    yaxis="y2",
+                )
+            )
+            fig_tl.update_layout(
+                height=360,
+                margin=dict(l=10, r=10, t=20, b=10),
+                hovermode="x unified",
+                yaxis=dict(title="Tổng bình luận tích lũy"),
+                yaxis2=dict(title="% Tiêu cực tích lũy", overlaying="y", side="right", range=[0, 100]),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            )
+        else:
+            tl_df["neg_rate"] = (
+                tl_df["neg_count"] * 100.0 / tl_df["valid_count"].clip(lower=1)
+            ).round(1)
+            fig_tl.add_trace(
+                go.Bar(
+                    x=tl_df["date"],
+                    y=tl_df["review_count"],
+                    name="Tổng lượt đánh giá / ngày",
+                    marker_color="#93c5fd",
+                    yaxis="y1",
+                )
+            )
+            fig_tl.add_trace(
+                go.Scatter(
+                    x=tl_df["date"],
+                    y=tl_df["neg_rate"],
+                    name="% Bình luận Tiêu cực / ngày",
+                    mode="lines",
+                    line=dict(color="#dc2626", width=2),
+                    yaxis="y2",
+                )
+            )
+            fig_tl.update_layout(
+                height=340,
+                margin=dict(l=10, r=10, t=20, b=10),
+                hovermode="x unified",
+                yaxis=dict(title="Số đánh giá / ngày"),
+                yaxis2=dict(title="% Tiêu cực", overlaying="y", side="right", range=[0, 100]),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            )
         st.plotly_chart(fig_tl, use_container_width=True)
     else:
         st.caption("Chưa có dữ liệu chuỗi thời gian theo ngày.")

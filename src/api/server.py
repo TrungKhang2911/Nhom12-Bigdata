@@ -11,15 +11,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
+from collections import defaultdict, deque
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from pymongo import DESCENDING
 
@@ -29,7 +32,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from config.settings import load_settings
 from src.processing.nlp_pipeline import SentimentNLPPipeline
-from src.serving.mongo_client import _get_db, check_mongo_status
+from src.serving.mongo_client import _get_db, check_mongo_status, strip_vietnamese_accents
 from src.serving.query_service import (
     get_app_daily_timeline,
     get_app_detail,
@@ -45,14 +48,82 @@ app = FastAPI(
     version="1.0.0",
 )
 
-# Bật CORS rộng để Frontend (React, Next.js, Vue, HTML...) chạy ở máy khác gọi trực tiếp không bị chặn
+# Cấu hình CORS linh hoạt qua biến môi trường API_ALLOWED_ORIGINS (mặc định "*" cho dev;
+# khi deploy production đặt VD: API_ALLOWED_ORIGINS=https://nhom12-app.vercel.app,http://localhost:3000)
+_RAW_ORIGINS = os.getenv("API_ALLOWED_ORIGINS", "*").strip()
+_ALLOWED_ORIGINS = ["*"] if _RAW_ORIGINS == "*" else [o.strip() for o in _RAW_ORIGINS.split(",") if o.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_ALLOWED_ORIGINS,
     allow_credentials=False,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
+
+# Rate Limit theo IP (cửa sổ trượt 60 giây, hỗ trợ lấy IP thật sau Cloudflare Tunnel / Proxy)
+_RATE_WINDOW_SECONDS = 60.0
+_GENERAL_RATE_LIMIT = max(10, int(os.getenv("API_RATE_LIMIT_PER_MIN", "100")))
+_NLP_RATE_LIMIT = max(5, int(os.getenv("API_NLP_RATE_LIMIT_PER_MIN", "20")))
+_RATE_BUCKETS: Dict[str, Deque[float]] = defaultdict(deque)
+
+
+def _extract_client_ip(request: Request) -> str:
+    cf_ip = request.headers.get("cf-connecting-ip")
+    if cf_ip:
+        return cf_ip.strip()
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+@app.middleware("http")
+async def security_and_rate_limit_middleware(request: Request, call_next):
+    path = request.url.path
+    limit_val = None
+    remaining_val = None
+
+    if path.startswith("/api/"):
+        client_ip = _extract_client_ip(request)
+        is_nlp = path.startswith("/api/nlp/")
+        limit_val = _NLP_RATE_LIMIT if is_nlp else _GENERAL_RATE_LIMIT
+        bucket_key = f"{client_ip}:{'nlp' if is_nlp else 'gen'}"
+
+        now = time.monotonic()
+        dq = _RATE_BUCKETS[bucket_key]
+        while dq and (now - dq[0]) > _RATE_WINDOW_SECONDS:
+            dq.popleft()
+
+        if len(dq) >= limit_val:
+            retry_after = max(1, int(_RATE_WINDOW_SECONDS - (now - dq[0])))
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "detail": f"Quá nhiều yêu cầu ({limit_val} req/phút). Vui lòng thử lại sau {retry_after} giây.",
+                    "retry_after_seconds": retry_after,
+                },
+                headers={
+                    "Retry-After": str(retry_after),
+                    "X-RateLimit-Limit": str(limit_val),
+                    "X-RateLimit-Remaining": "0",
+                    "X-Content-Type-Options": "nosniff",
+                    "X-Frame-Options": "DENY",
+                    "Referrer-Policy": "strict-origin-when-cross-origin",
+                },
+            )
+
+        dq.append(now)
+        remaining_val = max(0, limit_val - len(dq))
+
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    if limit_val is not None and remaining_val is not None:
+        response.headers["X-RateLimit-Limit"] = str(limit_val)
+        response.headers["X-RateLimit-Remaining"] = str(remaining_val)
+    return response
 
 # Cache nhẹ trong RAM (TTL 60 giây) cho các truy vấn tổng hợp toàn cục
 _CACHE: Dict[str, tuple[float, Any]] = {}
@@ -226,7 +297,7 @@ def api_highlights(
 # =====================================================================
 @app.get("/api/apps", tags=["Apps"])
 def api_list_apps(
-    q: str = Query("", description="Từ khóa tìm tên app, package ID, nhà phát triển hoặc thể loại"),
+    q: str = Query("", max_length=100, description="Từ khóa tìm tên app, package ID, nhà phát triển hoặc thể loại"),
     source_domain: str = Query("all", description="google_play | app_store | tiki | all"),
     category: str = Query("all", description="Tên thể loại hoặc all"),
     min_reviews: int = Query(0, ge=0),
@@ -247,12 +318,16 @@ def api_list_apps(
     kw = (q or "").strip()
     if kw:
         safe_regex = re.escape(kw)
-        flt["$or"] = [
+        norm_kw = strip_vietnamese_accents(kw)
+        or_clauses = [
             {"item_name": {"$regex": safe_regex, "$options": "i"}},
             {"item_id": {"$regex": safe_regex, "$options": "i"}},
             {"brand_or_developer": {"$regex": safe_regex, "$options": "i"}},
             {"category": {"$regex": safe_regex, "$options": "i"}},
         ]
+        if norm_kw:
+            or_clauses.insert(0, {"search_text": {"$regex": re.escape(norm_kw)}})
+        flt["$or"] = or_clauses
 
     sort_map = {
         "total_reviews": ("scorecard.total_reviews", DESCENDING),
@@ -264,9 +339,9 @@ def api_list_apps(
     }
     sort_field, sort_dir = sort_map.get(sort_by, ("scorecard.total_reviews", DESCENDING))
 
-    total = int(db.entities.count_documents(flt))
+    total = int(db.entities.count_documents(flt, maxTimeMS=5000))
     skip = (page - 1) * page_size
-    docs = list(db.entities.find(flt).sort(sort_field, sort_dir).skip(skip).limit(page_size))
+    docs = list(db.entities.find(flt).sort(sort_field, sort_dir).skip(skip).limit(page_size).max_time_ms(5000))
     total_pages = max(1, (total + page_size - 1) // page_size)
 
     return {
@@ -350,7 +425,7 @@ def api_app_reviews(
     entity_key: str,
     sentiment_label: str = Query("all", description="all | Positive | Neutral | Negative"),
     aspect: str = Query("all", description="all hoặc tên khía cạnh cụ thể"),
-    keyword: str = Query("", description="Từ khóa lọc nội dung bình luận"),
+    keyword: str = Query("", max_length=100, description="Từ khóa lọc nội dung bình luận"),
     sort_by: str = Query("helpful_votes", description="helpful_votes | newest | highest_score | lowest_score"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
@@ -375,9 +450,9 @@ def api_app_reviews(
     else:
         sort_spec = [("helpful_votes", DESCENDING), ("review_time", DESCENDING)]
 
-    total = int(db.reviews.count_documents(flt))
+    total = int(db.reviews.count_documents(flt, maxTimeMS=5000))
     skip = (page - 1) * page_size
-    docs = list(db.reviews.find(flt).sort(sort_spec).skip(skip).limit(page_size))
+    docs = list(db.reviews.find(flt).sort(sort_spec).skip(skip).limit(page_size).max_time_ms(5000))
     total_pages = max(1, (total + page_size - 1) // page_size)
 
     items = [

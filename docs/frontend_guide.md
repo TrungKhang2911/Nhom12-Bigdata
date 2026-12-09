@@ -243,5 +243,7 @@ Không cần phụ thuộc Tunnel bên ngoài, độ trễ gần như bằng 0:
 
 ### Checklist Bảo mật trước khi Public cho Người dùng
 - ✅ **Chỉ public** cổng Web (`3000`) và REST API (`8000`).
+- ✅ **Rate Limit tích hợp sẵn trên API:** tối đa **`100` req/phút/IP** cho các API đọc (`GET /api/*`) và **`20` req/phút/IP** cho `POST /api/nlp/analyze` (vượt ngưỡng trả HTTP `429 Too Many Requests` kèm header `Retry-After`). Frontend nên debounce ô tìm kiếm (~300ms) và hiển thị thông báo nhẹ nếu nhận mã `429`.
+- ✅ **Khóa CORS khi lên Production:** trên máy Server đặt biến môi trường `API_ALLOWED_ORIGINS=https://ten-app.vercel.app` trước khi chạy `src.api.server` để chỉ cho phép đúng domain Frontend gọi API.
 - ❌ **Tuyệt đối KHÔNG public** ra Internet các cổng hạ tầng: MongoDB (`27017`), HDFS (`9000`, `9870`), Kafka (`9092`) và trang Admin DevOps (`8501`).
 - ℹ️ Vì CSDL & API chạy trên máy Server cá nhân, nhớ giữ máy Server bật (MongoDB + `src.api.server` đang chạy) trong thời gian người dùng truy cập.

@@ -13,10 +13,11 @@ import argparse
 import ctypes
 import json
 import os
+import socket
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -50,6 +51,8 @@ ASPECT_ARRAY_SCHEMA = ArrayType(
 )
 
 BATCH_LOCK_FILE = Path(".batch_running.lock")
+DISTRIBUTED_LOCK_ID = "hdfs_silver_write_lock"
+DISTRIBUTED_LOCK_TTL_SECONDS = 7200  # 2 giờ tự hết hạn nếu máy giữ khóa bị sập nguồn
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -79,25 +82,61 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
-def acquire_batch_lock(run_id: str, lock_path: Path = BATCH_LOCK_FILE) -> None:
-    """Tạo file khóa báo hiệu PySpark Batch đang ghi HDFS Silver/Gold để Streaming tạm chờ."""
+def acquire_batch_lock(run_id: str, lock_path: Path = BATCH_LOCK_FILE, db=None, use_mongo: bool = True) -> None:
+    """Tạo khóa phân tán (MongoDB `system_locks` + fallback file local) báo hiệu Batch đang ghi HDFS."""
+    host = socket.gethostname()
+    pid = os.getpid()
+    now = datetime.now(timezone.utc)
+    if use_mongo:
+        try:
+            from src.serving.mongo_client import _get_db
+
+            eff_db = db if db is not None else _get_db()
+            eff_db.system_locks.update_one(
+                {"_id": DISTRIBUTED_LOCK_ID},
+                {
+                    "$set": {
+                        "owner_host": host,
+                        "owner_pid": pid,
+                        "run_id": run_id,
+                        "acquired_at": now,
+                        "expires_at": now + timedelta(seconds=DISTRIBUTED_LOCK_TTL_SECONDS),
+                    }
+                },
+                upsert=True,
+            )
+        except Exception:
+            pass
     try:
         payload = {
-            "pid": os.getpid(),
+            "host": host,
+            "pid": pid,
             "run_id": run_id,
-            "started_at": datetime.now(timezone.utc).isoformat(),
+            "started_at": now.isoformat(),
         }
         lock_path.write_text(json.dumps(payload), encoding="utf-8")
     except Exception:
         pass
 
 
-def release_batch_lock(lock_path: Path = BATCH_LOCK_FILE) -> None:
-    """Gỡ bỏ file khóa Batch sau khi hoàn tất hoặc dừng."""
+def release_batch_lock(lock_path: Path = BATCH_LOCK_FILE, db=None, use_mongo: bool = True) -> None:
+    """Gỡ bỏ khóa phân tán trên MongoDB và file local sau khi Batch hoàn tất hoặc dừng."""
+    host = socket.gethostname()
+    pid = os.getpid()
+    if use_mongo:
+        try:
+            from src.serving.mongo_client import _get_db
+
+            eff_db = db if db is not None else _get_db()
+            eff_db.system_locks.delete_one(
+                {"_id": DISTRIBUTED_LOCK_ID, "owner_host": host, "owner_pid": pid}
+            )
+        except Exception:
+            pass
     try:
         if lock_path.exists():
             data = json.loads(lock_path.read_text(encoding="utf-8"))
-            if int(data.get("pid", -1)) == os.getpid():
+            if int(data.get("pid", -1)) == pid:
                 lock_path.unlink(missing_ok=True)
     except Exception:
         try:
@@ -106,16 +145,46 @@ def release_batch_lock(lock_path: Path = BATCH_LOCK_FILE) -> None:
             pass
 
 
-def is_batch_lock_active(lock_path: Path = BATCH_LOCK_FILE) -> bool:
-    """Kiểm tra Batch có đang ghi HDFS không; tự dọn lock cũ nếu PID đã chết."""
+def is_batch_lock_active(lock_path: Path = BATCH_LOCK_FILE, db=None, use_mongo: bool = True) -> bool:
+    """Kiểm tra khóa phân tán (đa máy qua MongoDB `system_locks` + cục bộ qua `.batch_running.lock`)."""
+    host = socket.gethostname()
+    pid = os.getpid()
+    if use_mongo:
+        try:
+            from src.serving.mongo_client import _get_db
+
+            eff_db = db if db is not None else _get_db()
+            doc = eff_db.system_locks.find_one({"_id": DISTRIBUTED_LOCK_ID})
+            if doc:
+                exp = doc.get("expires_at")
+                now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+                if exp is not None:
+                    exp_cmp = exp.replace(tzinfo=None) if getattr(exp, "tzinfo", None) else exp
+                    if exp_cmp < now_naive:
+                        eff_db.system_locks.delete_one({"_id": DISTRIBUTED_LOCK_ID})
+                    else:
+                        owner_host = str(doc.get("owner_host") or "")
+                        owner_pid = int(doc.get("owner_pid") or 0)
+                        if owner_host == host:
+                            if owner_pid == pid:
+                                return False
+                            if _is_pid_alive(owner_pid):
+                                return True
+                            eff_db.system_locks.delete_one({"_id": DISTRIBUTED_LOCK_ID})
+                        else:
+                            # Khóa thuộc 1 máy khác trong cụm Tailscale và chưa hết hạn TTL
+                            return True
+        except Exception:
+            pass
+
     if not lock_path.exists():
         return False
     try:
         data = json.loads(lock_path.read_text(encoding="utf-8"))
-        pid = int(data.get("pid", 0))
-        if pid == os.getpid():
+        file_pid = int(data.get("pid", 0))
+        if file_pid == pid:
             return False
-        if _is_pid_alive(pid):
+        if _is_pid_alive(file_pid):
             return True
         lock_path.unlink(missing_ok=True)
         return False
@@ -127,13 +196,15 @@ def wait_for_batch_lock(
     lock_path: Path = BATCH_LOCK_FILE,
     poll_seconds: float = 5.0,
     max_wait_seconds: float = 3600.0,
+    db=None,
+    use_mongo: bool = True,
 ) -> None:
-    """Chờ Batch ghi xong HDFS Silver trước khi Streaming append (tránh xóa nhầm _temporary/)."""
+    """Chờ Batch (trên cùng máy hoặc máy khác trong cụm) ghi xong HDFS trước khi Streaming append."""
     waited = 0.0
     announced = False
-    while is_batch_lock_active(lock_path) and waited < max_wait_seconds:
+    while is_batch_lock_active(lock_path, db=db, use_mongo=use_mongo) and waited < max_wait_seconds:
         if not announced:
-            print("[Spark Streaming] Phát hiện PySpark Batch đang ghi HDFS Silver -> tạm chờ để tránh xung đột _temporary/...")
+            print("[Spark Streaming] Phát hiện PySpark Batch đang giữ khóa ghi HDFS -> tạm chờ để tránh xung đột _temporary/...")
             announced = True
         time.sleep(poll_seconds)
         waited += poll_seconds
@@ -343,7 +414,6 @@ def sync_spark_outputs_to_mongo(
     """Đẩy các bảng Gold và các bình luận có nội dung ở tầng Silver vào MongoDB Serving Layer."""
     scorecard_rows = [r.asDict(recursive=True) for r in gold_tables["app_scorecards"].collect()]
     aspect_rows = [r.asDict(recursive=True) for r in gold_tables["app_aspect_metrics"].collect()]
-    daily_rows = [r.asDict(recursive=True) for r in gold_tables["daily_metrics"].collect()]
 
     aspect_map: Dict[str, List[Dict[str, Any]]] = {}
     for row in aspect_rows:
@@ -363,7 +433,24 @@ def sync_spark_outputs_to_mongo(
         aspect_map[ek].sort(key=lambda x: x["mention_count"], reverse=True)
 
     ent_stats = upsert_entity_scorecards(scorecard_rows, aspect_map=aspect_map, settings=settings, db=db)
-    daily_stats = upsert_daily_metrics(daily_rows, db=db)
+
+    # Stream `daily_metrics` theo từng lô 5,000 dòng bằng toLocalIterator() thay vì .collect() 3.45M dòng về RAM
+    daily_stats = {"total": 0, "upserted": 0, "modified": 0}
+    daily_buffer: List[Dict[str, Any]] = []
+    for row in gold_tables["daily_metrics"].toLocalIterator():
+        daily_buffer.append(row.asDict(recursive=True))
+        if len(daily_buffer) >= 5000:
+            part = upsert_daily_metrics(daily_buffer, batch_size=5000, db=db)
+            daily_stats["total"] += part["total"]
+            daily_stats["upserted"] += part["upserted"]
+            daily_stats["modified"] += part["modified"]
+            daily_buffer.clear()
+    if daily_buffer:
+        part = upsert_daily_metrics(daily_buffer, batch_size=5000, db=db)
+        daily_stats["total"] += part["total"]
+        daily_stats["upserted"] += part["upserted"]
+        daily_stats["modified"] += part["modified"]
+        daily_buffer.clear()
 
     rev_stats = {"processed": 0, "upserted": 0, "modified": 0}
     if new_silver_df is not None:
@@ -482,7 +569,7 @@ def run_batch_pipeline(
     lock_acquired = False
     try:
         if not sync_mongo_only:
-            acquire_batch_lock(run_id)
+            acquire_batch_lock(run_id, db=db, use_mongo=not skip_mongo)
             lock_acquired = True
         delta_count = 0
         affected_entity_keys: List[str] = []
@@ -603,12 +690,73 @@ def run_batch_pipeline(
         raise
     finally:
         if lock_acquired:
-            release_batch_lock()
+            release_batch_lock(db=db, use_mongo=not skip_mongo)
         if own_spark:
             try:
                 spark_sess.stop()
             except Exception:
                 pass
+
+
+def compact_bronze_streaming_files(
+    *,
+    bronze_uri: Optional[str] = None,
+    settings: Optional[Settings] = None,
+) -> Dict[str, Any]:
+    """Gộp tất cả file nhỏ `part-*.parquet` do Streaming tạo ra trong HDFS Bronze thành 1 file gọn duy nhất."""
+    cfg = settings or load_settings()
+    eff_bronze = bronze_uri or cfg.hdfs_bronze_uri
+    use_hdfs = eff_bronze.startswith("hdfs://")
+    spark_sess = create_spark_session("Nhom12-Bronze-Compaction", settings=cfg, use_hdfs_default_fs=use_hdfs)
+    try:
+        jvm = spark_sess._jvm
+        jsc = spark_sess._jsc
+        path = jvm.org.apache.hadoop.fs.Path(eff_bronze)
+        fs = path.getFileSystem(jsc.hadoopConfiguration())
+        if not fs.exists(path):
+            return {"compacted_files": 0, "output_file": None}
+
+        part_paths = [
+            st.getPath()
+            for st in fs.listStatus(path)
+            if (not st.isDirectory()) and st.getPath().getName().startswith("part-") and st.getPath().getName().endswith(".parquet")
+        ]
+        if len(part_paths) <= 1:
+            return {"compacted_files": 0, "message": "Không có nhiều file nhỏ part-* để gộp."}
+
+        part_uris = [p.toString() for p in part_paths]
+        df = _align_bronze_schema(spark_sess.read.parquet(*part_uris)).dropDuplicates(["record_id"])
+        row_count = int(df.count())
+
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        tmp_dir = f"{eff_bronze.rstrip('/')}/_compact_tmp_{stamp}"
+        df.coalesce(1).write.mode("overwrite").parquet(tmp_dir)
+
+        tmp_path = jvm.org.apache.hadoop.fs.Path(tmp_dir)
+        out_name = f"streaming_compacted_{stamp}.parquet"
+        dest_path = jvm.org.apache.hadoop.fs.Path(f"{eff_bronze.rstrip('/')}/{out_name}")
+        moved = False
+        for st in fs.listStatus(tmp_path):
+            if st.getPath().getName().endswith(".parquet"):
+                fs.rename(st.getPath(), dest_path)
+                moved = True
+                break
+        fs.delete(tmp_path, True)
+
+        if moved:
+            for p in part_paths:
+                fs.delete(p, False)
+
+        return {
+            "compacted_files": len(part_paths),
+            "rows_retained": row_count,
+            "output_file": dest_path.toString() if moved else None,
+        }
+    finally:
+        try:
+            spark_sess.stop()
+        except Exception:
+            pass
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -641,7 +789,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Tự động kiểm tra danh sách file trên HDFS Bronze và chạy NLP lần lượt từng file chưa xử lý.",
     )
+    parser.add_argument(
+        "--compact",
+        action="store_true",
+        help="Gộp tất cả file nhỏ `part-*.parquet` từ Streaming trên HDFS Bronze thành 1 file gọn duy nhất.",
+    )
     args = parser.parse_args(argv)
+
+    if args.compact:
+        res = compact_bronze_streaming_files(bronze_uri=args.bronze_uri)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
 
     if args.all_unprocessed:
         from src.ingestion.hdfs_uploader import list_hdfs_bronze_files

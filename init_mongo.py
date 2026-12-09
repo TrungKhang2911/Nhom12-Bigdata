@@ -184,6 +184,11 @@ def _ensure_daily_metrics_index(db):
         unique=True,
         name="daily_metrics_lookup",
     )
+    # Hỗ trợ truy vấn timeline chỉ truyền entity_key (không cần source_domain) -> tránh COLLSCAN 3.45M docs
+    db.daily_metrics.create_index(
+        [("entity_key", ASCENDING), ("date", DESCENDING)],
+        name="daily_metrics_by_entity_date",
+    )
 
 
 def init_database(db):
@@ -205,6 +210,9 @@ def init_database(db):
         unique=True,
         name="entity_identity",
     )
+    db.entities.create_index([("scorecard.total_reviews", DESCENDING)], name="entities_by_total_reviews")
+    db.entities.create_index([("scorecard.trust_score", DESCENDING)], name="entities_by_trust_score")
+    db.entities.create_index([("search_text", ASCENDING)], name="entities_search_text")
 
     # Xóa index cũ trỏ sai trường, nếu đã được tạo trước đó.
     if "raw_processing_queue" in db.raw_reviews.index_information():

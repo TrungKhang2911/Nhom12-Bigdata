@@ -1,6 +1,7 @@
 import hashlib
 import json
 import math
+import unicodedata
 from datetime import datetime, timezone
 from typing import Any, Dict
 
@@ -441,14 +442,48 @@ def upsert_processed_reviews(reviews, run_id=None, db=None):
     }
 
 
-def upsert_daily_metrics(metrics, db=None):
-    """Ghi hàng loạt số liệu tổng hợp theo ngày vào `daily_metrics` (idempotent theo khóa duy nhất)."""
+def strip_vietnamese_accents(text: str) -> str:
+    """Chuyển chuỗi tiếng Việt về chữ thường không dấu (VD: 'Garena Liên Quân' -> 'garena lien quan')."""
+    if not text:
+        return ""
+    s = str(text).replace("đ", "d").replace("Đ", "D")
+    nfd = unicodedata.normalize("NFD", s)
+    return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn").lower().strip()
+
+
+def build_entity_search_text(doc: Dict[str, Any]) -> str:
+    """Gộp các trường tìm kiếm của 1 App về chuỗi không dấu viết thường."""
+    parts = [
+        doc.get("item_name") or "",
+        doc.get("item_id") or "",
+        doc.get("brand_or_developer") or "",
+        doc.get("category") or "",
+    ]
+    return strip_vietnamese_accents(" ".join(str(p) for p in parts if p))
+
+
+def upsert_daily_metrics(metrics, batch_size=5000, db=None):
+    """Ghi hàng loạt số liệu tổng hợp theo ngày vào `daily_metrics` theo từng lô (tránh OOM / timeout)."""
     if not metrics:
         return {"total": 0, "upserted": 0, "modified": 0}
 
     db = db if db is not None else _get_db()
     now = _now()
+    total_ops = 0
+    total_upserted = 0
+    total_modified = 0
     ops = []
+
+    def _flush():
+        nonlocal total_ops, total_upserted, total_modified
+        if not ops:
+            return
+        res = db.daily_metrics.bulk_write(ops, ordered=False)
+        total_ops += len(ops)
+        total_upserted += res.upserted_count
+        total_modified += res.modified_count
+        ops.clear()
+
     for metric in metrics:
         key = {
             "source_domain": metric["source_domain"],
@@ -459,19 +494,15 @@ def upsert_daily_metrics(metrics, db=None):
             **metric,
             "updated_at": now,
         }
-        ops.append(
-            UpdateOne(
-                key,
-                {"$set": payload},
-                upsert=True,
-            )
-        )
+        ops.append(UpdateOne(key, {"$set": payload}, upsert=True))
+        if len(ops) >= batch_size:
+            _flush()
 
-    result = db.daily_metrics.bulk_write(ops, ordered=False)
+    _flush()
     return {
-        "total": len(ops),
-        "upserted": result.upserted_count,
-        "modified": result.modified_count,
+        "total": total_ops,
+        "upserted": total_upserted,
+        "modified": total_modified,
     }
 
 
@@ -624,6 +655,7 @@ def upsert_entity_scorecards(scorecards, aspect_map=None, settings=None, db=None
             set_fields["category"] = sc["category"]
         if sc.get("brand_or_developer"):
             set_fields["brand_or_developer"] = sc["brand_or_developer"]
+        set_fields["search_text"] = build_entity_search_text(sc)
 
         ops.append(
             UpdateOne(

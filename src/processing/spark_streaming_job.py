@@ -55,16 +55,29 @@ def process_streaming_micro_batch(
     run_id = f"stream_b{batch_id}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:4]}"
 
     bronze_mapped = map_kafka_json_to_bronze(kafka_batch_df)
-    cleaned_batch = clean_bronze_dataframe(bronze_mapped)
+    cleaned_batch = clean_bronze_dataframe(bronze_mapped).cache()
 
-    silver_exists = _spark_path_exists(spark, silver_uri)
-    if silver_exists:
-        existing_ids = spark.read.parquet(silver_uri).select("record_id").distinct()
+    # Tối ưu lọc trùng (Partition Pruning): chỉ đọc đúng phân vùng (source_domain, year_month) có mặt trong micro-batch
+    # thay vì quét toàn bộ 31.5M+ dòng (1,963 phân vùng) mỗi 30 giây!
+    batch_partitions = [
+        (str(r["source_domain"]), str(r["year_month"]))
+        for r in cleaned_batch.select("source_domain", "year_month").distinct().collect()
+        if r["source_domain"] and r["year_month"]
+    ]
+    existing_part_uris = [
+        f"{silver_uri.rstrip('/')}/source_domain={dom}/year_month={ym}"
+        for dom, ym in batch_partitions
+        if _spark_path_exists(spark, f"{silver_uri.rstrip('/')}/source_domain={dom}/year_month={ym}")
+    ]
+
+    if existing_part_uris:
+        existing_ids = spark.read.parquet(*existing_part_uris).select("record_id").distinct()
         delta_df = cleaned_batch.join(existing_ids, on="record_id", how="left_anti")
     else:
         delta_df = cleaned_batch
 
     delta_pdf = delta_df.toPandas()
+    cleaned_batch.unpersist()
     new_count = int(len(delta_pdf))
     if new_count == 0:
         return
@@ -85,8 +98,8 @@ def process_streaming_micro_batch(
             pass
 
     try:
-        # Chờ nếu PySpark Batch đang ghi HDFS Silver để không xóa nhầm thư mục _temporary/
-        wait_for_batch_lock()
+        # Chờ nếu PySpark Batch (trên cùng máy hoặc máy khác trong cụm) đang giữ khóa ghi HDFS
+        wait_for_batch_lock(db=db, use_mongo=not skip_mongo)
 
         # 1. Lưu nối tiếp bản ghi thô 17 cột vào HDFS Bronze (coalesce(1) để tránh đẻ 16 file nhỏ mỗi đợt)
         materialized_delta.select(*UNIFIED_COLUMNS).coalesce(1).write.mode("append").parquet(bronze_uri)
@@ -94,12 +107,16 @@ def process_streaming_micro_batch(
         # 2. Chạy NLP SVM phân tán, materialize trước rồi mới ghi nối tiếp vào HDFS Silver
         nlp_df = apply_spark_nlp_pipeline(materialized_delta, model_path=settings.nlp_model_path).cache()
         nlp_df.count()
-        affected_keys = [r["entity_key"] for r in nlp_df.select("entity_key").distinct().collect()]
+        affected_meta = nlp_df.select("entity_key", "source_domain").distinct().collect()
+        affected_keys = [r["entity_key"] for r in affected_meta if r["entity_key"]]
+        affected_domains = sorted({str(r["source_domain"]) for r in affected_meta if r["source_domain"]})
         nlp_df.coalesce(1).write.mode("append").partitionBy("source_domain", "year_month").parquet(silver_uri)
 
-        # 3. Tính lại Gold metrics CHỈ cho các App vừa có bình luận mới (nhanh gấp 20x so với quét toàn bộ Silver)
+        # 3. Tính lại Gold metrics CHỈ cho các App vừa có bình luận mới (lọc theo source_domain trước để cắt phân vùng)
         full_silver = spark.read.parquet(silver_uri)
-        affected_silver = full_silver.filter(F.col("entity_key").isin(affected_keys))
+        affected_silver = full_silver.filter(
+            F.col("source_domain").isin(affected_domains) & F.col("entity_key").isin(affected_keys)
+        )
         affected_gold = compute_gold_tables(affected_silver)
 
         # Chỉ khởi tạo HDFS Gold lần đầu nếu chưa tồn tại (cập nhật Gold toàn cục do Batch đảm nhiệm)
@@ -178,6 +195,7 @@ def run_streaming_job(
         .option("kafka.bootstrap.servers", cfg.kafka_bootstrap_servers)
         .option("subscribe", cfg.kafka_topic)
         .option("startingOffsets", starting_offsets)
+        .option("maxOffsetsPerTrigger", 5000)
         .option("failOnDataLoss", "false")
         .load()
     )

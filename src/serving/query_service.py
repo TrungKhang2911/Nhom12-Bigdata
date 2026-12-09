@@ -6,41 +6,71 @@ from typing import Any, Dict, List, Optional
 
 from pymongo import DESCENDING
 
-from src.serving.mongo_client import _get_db
+from src.serving.mongo_client import _get_db, strip_vietnamese_accents
 
 
 def get_system_overview(db=None) -> Dict[str, Any]:
-    """Lấy các chỉ số KPI tổng quan toàn hệ thống từ collection `entities` và `pipeline_runs`."""
+    """Lấy các chỉ số KPI tổng quan toàn hệ thống trực tiếp bằng MongoDB Aggregation ($group)."""
     db = db if db is not None else _get_db()
-    entities = list(
-        db.entities.find(
-            {"scorecard": {"$exists": True}},
-            {
-                "source_domain": 1,
-                "category": 1,
-                "scorecard": 1,
-                "streaming": 1,
-            },
+    if hasattr(db.entities, "aggregate"):
+        agg = list(
+            db.entities.aggregate(
+                [
+                    {"$match": {"scorecard": {"$exists": True}}},
+                    {
+                        "$group": {
+                            "_id": None,
+                            "total_apps": {"$sum": 1},
+                            "total_reviews": {"$sum": {"$ifNull": ["$scorecard.total_reviews", 0]}},
+                            "valid_reviews": {"$sum": {"$ifNull": ["$scorecard.valid_reviews", 0]}},
+                            "noise_reviews": {"$sum": {"$ifNull": ["$scorecard.noise_reviews", 0]}},
+                            "pos_count": {"$sum": {"$ifNull": ["$scorecard.pos_count", 0]}},
+                            "neu_count": {"$sum": {"$ifNull": ["$scorecard.neu_count", 0]}},
+                            "neg_count": {"$sum": {"$ifNull": ["$scorecard.neg_count", 0]}},
+                            "weighted_rating_sum": {
+                                "$sum": {
+                                    "$multiply": [
+                                        {"$ifNull": ["$scorecard.avg_rating", 0.0]},
+                                        {"$ifNull": ["$scorecard.total_reviews", 0]},
+                                    ]
+                                }
+                            },
+                            "categories": {"$addToSet": "$category"},
+                            "platforms": {"$addToSet": "$source_domain"},
+                        }
+                    },
+                ]
+            )
         )
-    )
-    total_apps = len(entities)
-    total_reviews = sum(int(e.get("scorecard", {}).get("total_reviews", 0)) for e in entities)
-    valid_reviews = sum(int(e.get("scorecard", {}).get("valid_reviews", 0)) for e in entities)
-    noise_reviews = sum(int(e.get("scorecard", {}).get("noise_reviews", 0)) for e in entities)
-    pos_total = sum(int(e.get("scorecard", {}).get("pos_count", 0)) for e in entities)
-    neu_total = sum(int(e.get("scorecard", {}).get("neu_count", 0)) for e in entities)
-    neg_total = sum(int(e.get("scorecard", {}).get("neg_count", 0)) for e in entities)
+        row = agg[0] if agg else {}
+        total_apps = int(row.get("total_apps", 0))
+        total_reviews = int(row.get("total_reviews", 0))
+        valid_reviews = int(row.get("valid_reviews", 0))
+        noise_reviews = int(row.get("noise_reviews", 0))
+        pos_total = int(row.get("pos_count", 0))
+        neu_total = int(row.get("neu_count", 0))
+        neg_total = int(row.get("neg_count", 0))
+        weighted_rating_num = float(row.get("weighted_rating_sum", 0.0))
+        categories = sorted(str(c) for c in (row.get("categories") or []) if c)
+        platforms = sorted(str(p) for p in (row.get("platforms") or []) if p)
+    else:
+        entities = list(db.entities.find({"scorecard": {"$exists": True}}))
+        total_apps = len(entities)
+        total_reviews = sum(int(e.get("scorecard", {}).get("total_reviews", 0)) for e in entities)
+        valid_reviews = sum(int(e.get("scorecard", {}).get("valid_reviews", 0)) for e in entities)
+        noise_reviews = sum(int(e.get("scorecard", {}).get("noise_reviews", 0)) for e in entities)
+        pos_total = sum(int(e.get("scorecard", {}).get("pos_count", 0)) for e in entities)
+        neu_total = sum(int(e.get("scorecard", {}).get("neu_count", 0)) for e in entities)
+        neg_total = sum(int(e.get("scorecard", {}).get("neg_count", 0)) for e in entities)
+        weighted_rating_num = sum(
+            float(e.get("scorecard", {}).get("avg_rating", 0.0)) * int(e.get("scorecard", {}).get("total_reviews", 0))
+            for e in entities
+        )
+        categories = sorted({str(e.get("category")) for e in entities if e.get("category")})
+        platforms = sorted({str(e.get("source_domain")) for e in entities if e.get("source_domain")})
 
-    weighted_rating_num = sum(
-        float(e.get("scorecard", {}).get("avg_rating", 0.0))
-        * int(e.get("scorecard", {}).get("total_reviews", 0))
-        for e in entities
-    )
     avg_rating = round(weighted_rating_num / max(total_reviews, 1), 2) if total_reviews else 0.0
     pos_pct = round(pos_total * 100.0 / max(valid_reviews, 1), 2) if valid_reviews else 0.0
-
-    categories = sorted({str(e.get("category")) for e in entities if e.get("category")})
-    platforms = sorted({str(e.get("source_domain")) for e in entities if e.get("source_domain")})
 
     last_run = db.pipeline_runs.find_one(sort=[("started_at", DESCENDING)])
 
@@ -84,12 +114,16 @@ def search_apps(
     q = (query or "").strip()
     if q:
         safe_regex = re.escape(q)
-        flt["$or"] = [
+        norm_q = strip_vietnamese_accents(q)
+        or_clauses = [
             {"item_name": {"$regex": safe_regex, "$options": "i"}},
             {"item_id": {"$regex": safe_regex, "$options": "i"}},
             {"brand_or_developer": {"$regex": safe_regex, "$options": "i"}},
             {"category": {"$regex": safe_regex, "$options": "i"}},
         ]
+        if norm_q:
+            or_clauses.insert(0, {"search_text": {"$regex": re.escape(norm_q)}})
+        flt["$or"] = or_clauses
 
     sort_map = {
         "total_reviews": ("scorecard.total_reviews", DESCENDING),

@@ -9,6 +9,7 @@ Gồm 4 phân hệ:
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -33,7 +34,12 @@ from src.ingestion.hdfs_uploader import (
     upload_parquet_to_hdfs,
 )
 from src.processing.nlp_pipeline import SentimentNLPPipeline
-from src.serving.mongo_client import check_kafka_status, check_mongo_status
+from src.serving.mongo_client import (
+    check_kafka_status,
+    check_mongo_status,
+    get_bronze_file_manifest,
+    trim_serving_reviews_per_app,
+)
 from src.serving.query_service import (
     get_app_daily_timeline,
     get_app_detail,
@@ -83,6 +89,29 @@ def _format_vn_time(val: Any, default: str = "") -> str:
     else:
         return str(val)[:19]
     return dt.astimezone(VN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _pick_local_parquet_dialog() -> str:
+    """Mở hộp thoại Windows File Explorer gốc để chọn nhanh file .parquet cục bộ (không cần copy file lớn qua trình duyệt)."""
+    code = (
+        "import tkinter as tk; from tkinter import filedialog; "
+        "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+        "p = filedialog.askopenfilename(title='Chon file Parquet can nap vao HDFS & MongoDB', "
+        "filetypes=[('Parquet files', '*.parquet'), ('All files', '*.*')]); "
+        "r.destroy(); print(p or '')"
+    )
+    try:
+        res = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+        return (res.stdout or "").strip()
+    except Exception:
+        return ""
 
 
 def _format_interval(minutes: int) -> str:
@@ -782,14 +811,48 @@ def _render_ops_and_ingest_tab() -> None:
 
     in_col1, in_col2 = st.columns([2.0, 1.2])
     with in_col1:
-        preset_opts = ["(Nhập đường dẫn tùy chọn)", *[str(p) for p in candidate_files]]
-        picked = st.selectbox("Chọn nhanh file Parquet trong `data/crawled/` hoặc `data/incoming/`", options=preset_opts)
-        custom_path = st.text_input(
-            "Hoặc nhập đường dẫn tuyệt đối tới file `.parquet` bất kỳ trên máy",
-            value="",
-            placeholder=r"VD: D:\Downloads\google_play_son.parquet",
+        uploaded_pq = st.file_uploader(
+            "📂 Browse hoặc kéo thả file `.parquet` (hỗ trợ tới 4 GB)",
+            type=["parquet"],
+            help="File được chọn sẽ lưu vào thư mục `data/incoming/` để sẵn sàng đẩy lên HDFS Bronze.",
         )
-        target_file = custom_path.strip() if custom_path.strip() else (picked if picked != "(Nhập đường dẫn tùy chọn)" else "")
+        uploaded_saved_path = ""
+        if uploaded_pq is not None:
+            cfg.incoming_data_dir.mkdir(parents=True, exist_ok=True)
+            dest_local = cfg.incoming_data_dir / uploaded_pq.name
+            sig = f"{uploaded_pq.name}:{uploaded_pq.size}"
+            if st.session_state.get("_last_uploaded_pq_sig") != sig or not dest_local.exists():
+                dest_local.write_bytes(uploaded_pq.getbuffer())
+                st.session_state["_last_uploaded_pq_sig"] = sig
+            uploaded_saved_path = str(dest_local)
+
+        br_col1, br_col2 = st.columns([2.4, 1.3])
+        with br_col1:
+            preset_opts = ["(Chưa chọn từ thư mục có sẵn)", *[str(p) for p in candidate_files]]
+            picked = st.selectbox(
+                "Hoặc chọn nhanh file đã có trong `data/crawled/` & `data/incoming/`",
+                options=preset_opts,
+            )
+        with br_col2:
+            st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+            if st.button("📁 Browse trên máy (nhanh)", use_container_width=True, help="Mở hộp thoại Windows chọn trực tiếp file lớn không cần upload qua trình duyệt"):
+                chosen_path = _pick_local_parquet_dialog()
+                if chosen_path:
+                    st.session_state["browsed_parquet_path"] = chosen_path
+                    st.rerun()
+
+        browsed_path = st.session_state.get("browsed_parquet_path", "")
+        if browsed_path:
+            st.caption(f"Đang chọn từ máy: `{browsed_path}`")
+
+        if uploaded_saved_path:
+            target_file = uploaded_saved_path
+        elif browsed_path:
+            target_file = browsed_path
+        elif picked != "(Chưa chọn từ thư mục có sẵn)":
+            target_file = picked
+        else:
+            target_file = ""
 
     with in_col2:
         sample_limit = st.number_input(
@@ -803,10 +866,28 @@ def _render_ops_and_ingest_tab() -> None:
             "Giới hạn review/App đồng bộ MongoDB (0 = tất cả)",
             min_value=0,
             max_value=500000,
-            value=3000,
-            step=1000,
+            value=int(cfg.serving_reviews_per_app or 200),
+            step=100,
         )
         full_refresh = st.checkbox("Chạy lại từ đầu (Full Refresh)", value=False)
+
+    # Tách riêng danh sách File Batch lớn và File Streaming nhỏ trên HDFS Bronze
+    bronze_files = list_hdfs_bronze_files(cfg) if hdfs_st["online"] else []
+    batch_bronze_files = [f for f in bronze_files if not f["file_name"].startswith("part-")]
+    stream_bronze_files = [f for f in bronze_files if f["file_name"].startswith("part-")]
+    manifest = get_bronze_file_manifest() if mongo_st["online"] else {}
+
+    pending_bronze_files = [f for f in batch_bronze_files if f["file_name"] not in manifest]
+    bronze_target_opts = [
+        f"⚡ Tự động chạy lần lượt file chưa NLP ({len(pending_bronze_files)} file)",
+        "📦 Toàn bộ thư mục HDFS Bronze",
+        *[f"📄 Riêng file: {f['file_name']} ({f['size_mb']} MB)" for f in batch_bronze_files],
+    ]
+    chosen_bronze_mode = st.selectbox(
+        "🎯 Chọn phạm vi chạy PySpark NLP trên HDFS Bronze",
+        options=bronze_target_opts,
+        help="Khuyên dùng chạy riêng từng file hoặc tự động chạy lần lượt file chưa NLP để nhẹ RAM và tránh đọc lại file cũ.",
+    )
 
     if target_file and Path(target_file).exists():
         try:
@@ -818,7 +899,7 @@ def _render_ops_and_ingest_tab() -> None:
         except Exception as exc:
             st.error(f"File Parquet không hợp lệ: {exc}")
 
-    b_up, b_spark, b_sync = st.columns(3)
+    b_up, b_spark, b_sync, b_trim = st.columns(4)
     if b_up.button("1️⃣ Đẩy Parquet lên HDFS Bronze", use_container_width=True, disabled=not target_file):
         with st.spinner("Đang kiểm tra schema và đẩy file lên HDFS Bronze qua WebHDFS..."):
             try:
@@ -829,34 +910,41 @@ def _render_ops_and_ingest_tab() -> None:
             except Exception as exc:
                 st.error(f"Lỗi nạp HDFS: {exc}")
 
-    if b_spark.button("2️⃣ Chạy PySpark Incremental NLP", type="primary", use_container_width=True):
-        with st.spinner("PySpark đang đọc HDFS Bronze, lọc dòng mới, chạy NLP SVM phân tán và cập nhật MongoDB..."):
+    if b_spark.button("2️⃣ Chạy PySpark NLP (Subprocess)", type="primary", use_container_width=True):
+        with st.spinner("Đang chạy PySpark NLP trong tiến trình độc lập (không treo Web UI)..."):
             try:
-                from src.processing.spark_batch_job import run_batch_pipeline
+                cmd_args: List[str] = ["--max-serving-reviews-per-app", str(int(max_serv))]
+                if int(sample_limit) > 0:
+                    cmd_args.extend(["--sample-limit", str(int(sample_limit))])
+                if chosen_bronze_mode.startswith("⚡"):
+                    cmd_args.append("--all-unprocessed")
+                elif chosen_bronze_mode.startswith("📄 Riêng file: "):
+                    sel_fname = chosen_bronze_mode.split("📄 Riêng file: ", 1)[1].rsplit(" (", 1)[0]
+                    match = next((f for f in batch_bronze_files if f["file_name"] == sel_fname), None)
+                    if match:
+                        cmd_args.extend(
+                            ["--bronze-uri", f"{cfg.hdfs_namenode_uri.rstrip('/')}{match['hdfs_path']}"]
+                        )
+                if full_refresh and not chosen_bronze_mode.startswith("⚡"):
+                    cmd_args.append("--full-refresh")
 
-                res = run_batch_pipeline(
-                    full_refresh=full_refresh,
-                    sample_limit=int(sample_limit),
-                    max_serving_reviews_per_app=int(max_serv) if max_serv > 0 else 0,
-                    settings=cfg,
-                )
-                st.success(
-                    f"Hoàn tất trong **{res['elapsed_seconds']}s** (`{res['mode']}`): "
-                    f"xử lý NLP mới **{res['new_rows_processed_by_nlp']:,}** dòng "
-                    f"(tổng HDFS Silver: **{res['total_silver_rows']:,}** dòng)."
-                )
+                res = _run_spark_batch_subprocess(cmd_args)
+                if res.get("mode") == "all_unprocessed":
+                    st.success(f"Đã tự động xử lý lần lượt **{res.get('processed_files', 0)} file** chưa chạy NLP!")
+                else:
+                    st.success(
+                        f"Hoàn tất trong **{res['elapsed_seconds']}s** (`{res['mode']}`): "
+                        f"xử lý NLP mới **{res['new_rows_processed_by_nlp']:,}** dòng "
+                        f"(tổng HDFS Silver: **{res['total_silver_rows']:,}** dòng)."
+                    )
             except Exception as exc:
                 st.error(f"Lỗi chạy PySpark Batch: {exc}")
 
-    if b_sync.button("3️⃣ Đồng bộ lại MongoDB từ Silver (Không chạy lại NLP)", use_container_width=True):
-        with st.spinner("Đang đọc thẳng HDFS Silver và đồng bộ lại sang MongoDB Local..."):
+    if b_sync.button("3️⃣ Đồng bộ lại MongoDB từ Silver", use_container_width=True):
+        with st.spinner("Đang đọc thẳng HDFS Silver (subprocess) và đồng bộ lại sang MongoDB Local..."):
             try:
-                from src.processing.spark_batch_job import run_batch_pipeline
-
-                res = run_batch_pipeline(
-                    sync_mongo_only=True,
-                    max_serving_reviews_per_app=int(max_serv) if max_serv > 0 else 0,
-                    settings=cfg,
+                res = _run_spark_batch_subprocess(
+                    ["--sync-mongo-only", "--max-serving-reviews-per-app", str(int(max_serv))]
                 )
                 st.success(
                     f"Đồng bộ xong trong **{res['elapsed_seconds']}s** "
@@ -865,11 +953,65 @@ def _render_ops_and_ingest_tab() -> None:
             except Exception as exc:
                 st.error(f"Lỗi đồng bộ MongoDB: {exc}")
 
-    if hdfs_st["online"]:
-        bronze_files = list_hdfs_bronze_files(cfg)
-        if bronze_files:
-            with st.expander(f"📦 Danh sách file Parquet hiện có trên HDFS Bronze ({len(bronze_files)} file)"):
-                st.dataframe(pd.DataFrame(bronze_files), use_container_width=True, hide_index=True)
+    if b_trim.button(f"✂️ Cắt gọn MongoDB (≤{int(max_serv or 200)}/App)", use_container_width=True):
+        with st.spinner("Đang giữ lại top bình luận hữu ích/mới nhất trên mỗi App trong MongoDB..."):
+            try:
+                t_res = trim_serving_reviews_per_app(max_per_app=max(1, int(max_serv or 200)))
+                st.success(
+                    f"Đã cắt gọn **{t_res['apps_trimmed']:,} app**, xóa **{t_res['deleted_reviews']:,}** bình luận dư "
+                    f"(còn lại **{t_res['remaining_reviews']:,}** bình luận trong MongoDB)."
+                )
+            except Exception as exc:
+                st.error(f"Lỗi cắt gọn MongoDB: {exc}")
+
+    if hdfs_st["online"] and bronze_files:
+        st_total_mb = round(sum(float(f.get("size_mb", 0.0)) for f in stream_bronze_files), 2)
+        with st.expander(
+            f"📦 Trạng thái File trên HDFS Bronze: {len(batch_bronze_files)} file Batch lớn "
+            f"(⏳ {len(pending_bronze_files)} chưa chạy NLP) + {len(stream_bronze_files)} file Streaming ({st_total_mb} MB)",
+            expanded=True,
+        ):
+            if batch_bronze_files:
+                batch_rows = []
+                for f in batch_bronze_files:
+                    m_info = manifest.get(f["file_name"])
+                    batch_rows.append(
+                        {
+                            "Trạng thái NLP": "✅ Đã chạy NLP" if m_info else "⏳ Chưa chạy NLP",
+                            "Tên file": f["file_name"],
+                            "Dung lượng (MB)": f["size_mb"],
+                            "Cập nhật HDFS": f["modified"],
+                            "Đợt chạy gần nhất": (m_info or {}).get("last_run_id", ""),
+                            "Thời điểm NLP (VN)": _format_vn_time((m_info or {}).get("processed_at"), "") if m_info else "",
+                        }
+                    )
+                st.dataframe(pd.DataFrame(batch_rows), use_container_width=True, hide_index=True)
+            if stream_bronze_files:
+                st.caption(
+                    f"⚡ Ngoài ra có **{len(stream_bronze_files)} file micro-batch Streaming (`part-*.snappy.parquet`)** "
+                    f"tổng dung lượng **{st_total_mb} MB** (đã được tự động xử lý NLP realtime khi đi qua Kafka)."
+                )
+
+
+def _run_spark_batch_subprocess(extra_args: List[str]) -> Dict[str, Any]:
+    """Chạy `src.processing.spark_batch_job` bằng tiến trình con độc lập để tránh lỗi Py4J WinError 10061 trên Streamlit."""
+    cmd = [sys.executable, "-m", "src.processing.spark_batch_job", *extra_args]
+    proc = subprocess.run(
+        cmd,
+        cwd=str(ROOT_DIR),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0:
+        err_tail = (proc.stderr or proc.stdout or "").strip()[-1500:]
+        raise RuntimeError(err_tail or f"Spark Batch thoát với mã lỗi {proc.returncode}")
+
+    stdout = (proc.stdout or "").strip()
+    start_idx = stdout.rfind("\n{")
+    json_blob = stdout[start_idx + 1 :] if start_idx >= 0 else stdout[stdout.find("{") :]
+    return json.loads(json_blob)
 
 
 def _render_nlp_playground_tab() -> None:

@@ -4,6 +4,7 @@ __pycache__/
 *.py[cod]
 .env
 .runtime_pids.json
+.batch_running.lock
 .pytest_cache/
 data/*
 !data/raw/

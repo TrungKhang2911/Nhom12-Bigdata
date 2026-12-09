@@ -49,13 +49,8 @@ def clean_bronze_dataframe(df: Any) -> Any:
         .withColumn("raw_text", F.when(F.col("raw_text").isNull(), F.lit(None).cast("string")).otherwise(F.trim(F.col("raw_text"))))
     )
 
-    # Giữ bản ghi thu thập mới nhất nếu trùng record_id trong cùng lô
-    w = Window.partitionBy("record_id").orderBy(F.col("collected_at").desc_nulls_last())
-    deduped = (
-        cleaned.withColumn("_rn", F.row_number().over(w))
-        .filter(F.col("_rn") == 1)
-        .drop("_rn")
-    )
+    # Khử trùng trực tiếp theo record_id (nhẹ shuffle & RAM hơn nhiều so với Window sort trên 8+ triệu dòng)
+    deduped = cleaned.dropDuplicates(["record_id"])
 
     # Tách ngày YYYY-MM-DD và tháng YYYY-MM từ chuỗi ISO-8601 review_time (hoặc collected_at)
     ts_str = F.coalesce(F.col("review_time"), F.col("collected_at"))

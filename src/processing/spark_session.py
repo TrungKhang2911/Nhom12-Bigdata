@@ -53,13 +53,21 @@ def create_spark_session(
     cfg = configure_pyspark_env(settings)
     from pyspark.sql import SparkSession
 
+    spark_local_dir = Path(r"D:\spark-temp") if Path(r"D:\\").exists() else Path.home() / "spark-temp"
+    spark_local_dir.mkdir(parents=True, exist_ok=True)
+    eff_partitions = max(64, int(cfg.spark_shuffle_partitions or 64))
+    eff_master = "local[4]" if cfg.spark_master == "local[*]" else cfg.spark_master
+
     builder = (
         SparkSession.builder.appName(app_name)
-        .master(cfg.spark_master)
+        .master(eff_master)
         .config("spark.driver.memory", cfg.spark_driver_memory)
-        .config("spark.sql.shuffle.partitions", str(cfg.spark_shuffle_partitions))
+        .config("spark.local.dir", str(spark_local_dir))
+        .config("spark.sql.shuffle.partitions", str(eff_partitions))
+        .config("spark.sql.files.maxPartitionBytes", "67108864")
+        .config("spark.memory.fraction", "0.5")
         .config("spark.sql.execution.arrow.pyspark.enabled", "true")
-        .config("spark.sql.execution.arrow.maxRecordsPerBatch", "5000")
+        .config("spark.sql.execution.arrow.maxRecordsPerBatch", "2000")
         .config("spark.sql.parquet.MergeSchema", "false")
         .config("spark.sql.session.timeZone", "UTC")
         .config("spark.python.worker.reuse", "true")

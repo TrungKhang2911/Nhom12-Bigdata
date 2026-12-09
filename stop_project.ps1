@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Tat toan bo He thong Nhom 12 Big Data mot cach an toan chi bang 1 lenh (GIU NGUYEN 100% du lieu HDFS & MongoDB).
 .EXAMPLE
@@ -10,7 +10,7 @@ Set-Location $RootDir
 $PidFile = Join-Path $RootDir ".runtime_pids.json"
 
 Write-Host "==================================================================" -ForegroundColor Cyan
-Write-Host "  NHOM 12 BIG DATA — TAT AN TOAN TOAN BO HE THONG (1 LENH)" -ForegroundColor Cyan
+Write-Host "  NHOM 12 BIG DATA - TAT AN TOAN TOAN BO HE THONG (1 LENH)" -ForegroundColor Cyan
 Write-Host "==================================================================" -ForegroundColor Cyan
 
 # 1. Tat cac tien trinh ung dung (Streamlit, Adaptive Producer, Spark Streaming)
@@ -52,7 +52,7 @@ if (Test-Path "D:\hadoop-3.3.6\sbin\stop-dfs.cmd") {
     Start-Sleep -Seconds 2
 }
 
-# Kiem tra neu NameNode / DataNode van con chay ngam thi dung sach
+# Kiem tra neu NameNode / DataNode / SparkSubmit van con chay ngam thi dung sach
 $hadoopJava = Get-CimInstance Win32_Process -Filter "Name='java.exe'" -ErrorAction SilentlyContinue |
     Where-Object {
         $_.CommandLine -and (
@@ -84,4 +84,3 @@ Write-Host "`n==================================================================
 Write-Host "  DA TAT AN TOAN TOAN BO HE THONG!" -ForegroundColor Green
 Write-Host "  Lan sau chi can go lai: .\start_project.ps1" -ForegroundColor Yellow
 Write-Host "==================================================================" -ForegroundColor Green
-

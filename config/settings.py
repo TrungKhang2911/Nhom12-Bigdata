@@ -49,7 +49,7 @@ class Settings:
     crawled_data_dir: Path = Path("data/crawled")
     incoming_data_dir: Path = Path("data/incoming")
     nlp_model_path: Path = Path("models/3_Max_Single_F1_SVM.pkl")
-    serving_reviews_per_app: int = 0  # 0 = lưu toàn bộ review lên MongoDB local
+    serving_reviews_per_app: int = 200  # tối đa 200 review/app lên MongoDB Serving (0 = không giới hạn)
 
     # Adaptive Streaming (chu kỳ quét tự động tính theo Vận tốc bình luận + Độ mới + Backoff)
     stream_high_volume_threshold: int = 100000
@@ -236,7 +236,7 @@ def load_settings() -> Settings:
         crawled_data_dir=Path(os.getenv("CRAWLED_DATA_DIR", "data/crawled")),
         incoming_data_dir=Path(os.getenv("INCOMING_DATA_DIR", "data/incoming")),
         nlp_model_path=Path(os.getenv("NLP_MODEL_PATH", "models/3_Max_Single_F1_SVM.pkl")),
-        serving_reviews_per_app=int(os.getenv("SERVING_REVIEWS_PER_APP", "0")),
+        serving_reviews_per_app=int(os.getenv("SERVING_REVIEWS_PER_APP", "200")),
         stream_high_volume_threshold=int(os.getenv("STREAM_HIGH_VOLUME_THRESHOLD", "100000")),
         stream_mid_volume_threshold=int(os.getenv("STREAM_MID_VOLUME_THRESHOLD", "10000")),
         stream_high_interval_minutes=int(os.getenv("STREAM_HIGH_INTERVAL_MINUTES", "10")),

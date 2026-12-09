@@ -10,7 +10,10 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
+import os
+import sys
 import time
 import uuid
 from datetime import datetime, timezone
@@ -23,12 +26,15 @@ from pyspark.sql.types import ArrayType, StringType, StructField, StructType
 from pyspark.sql.window import Window
 
 from config.settings import Settings, load_settings
+from src.ingestion.platform_crawler import UNIFIED_COLUMNS
 from src.processing.data_cleaner import clean_bronze_dataframe
 from src.processing.nlp_pipeline import apply_spark_nlp_pipeline
 from src.processing.spark_session import create_spark_session
 from src.serving.mongo_client import (
     bulk_upsert_silver_reviews,
     finish_pipeline_run,
+    get_bronze_file_manifest,
+    record_bronze_file_processed,
     start_pipeline_run,
     upsert_daily_metrics,
     upsert_entity_scorecards,
@@ -42,6 +48,95 @@ ASPECT_ARRAY_SCHEMA = ArrayType(
         ]
     )
 )
+
+BATCH_LOCK_FILE = Path(".batch_running.lock")
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Kiểm tra tiến trình PID có còn đang chạy không (hỗ trợ chuẩn Windows + POSIX)."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return int(exit_code.value) == STILL_ACTIVE
+                return False
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def acquire_batch_lock(run_id: str, lock_path: Path = BATCH_LOCK_FILE) -> None:
+    """Tạo file khóa báo hiệu PySpark Batch đang ghi HDFS Silver/Gold để Streaming tạm chờ."""
+    try:
+        payload = {
+            "pid": os.getpid(),
+            "run_id": run_id,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        }
+        lock_path.write_text(json.dumps(payload), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def release_batch_lock(lock_path: Path = BATCH_LOCK_FILE) -> None:
+    """Gỡ bỏ file khóa Batch sau khi hoàn tất hoặc dừng."""
+    try:
+        if lock_path.exists():
+            data = json.loads(lock_path.read_text(encoding="utf-8"))
+            if int(data.get("pid", -1)) == os.getpid():
+                lock_path.unlink(missing_ok=True)
+    except Exception:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def is_batch_lock_active(lock_path: Path = BATCH_LOCK_FILE) -> bool:
+    """Kiểm tra Batch có đang ghi HDFS không; tự dọn lock cũ nếu PID đã chết."""
+    if not lock_path.exists():
+        return False
+    try:
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+        pid = int(data.get("pid", 0))
+        if pid == os.getpid():
+            return False
+        if _is_pid_alive(pid):
+            return True
+        lock_path.unlink(missing_ok=True)
+        return False
+    except Exception:
+        return False
+
+
+def wait_for_batch_lock(
+    lock_path: Path = BATCH_LOCK_FILE,
+    poll_seconds: float = 5.0,
+    max_wait_seconds: float = 3600.0,
+) -> None:
+    """Chờ Batch ghi xong HDFS Silver trước khi Streaming append (tránh xóa nhầm _temporary/)."""
+    waited = 0.0
+    announced = False
+    while is_batch_lock_active(lock_path) and waited < max_wait_seconds:
+        if not announced:
+            print("[Spark Streaming] Phát hiện PySpark Batch đang ghi HDFS Silver -> tạm chờ để tránh xung đột _temporary/...")
+            announced = True
+        time.sleep(poll_seconds)
+        waited += poll_seconds
 
 
 def _spark_path_exists(spark: SparkSession, uri: str) -> bool:
@@ -57,6 +152,76 @@ def _spark_path_exists(spark: SparkSession, uri: str) -> bool:
         return len(statuses) > 0
     except Exception:
         return False
+
+
+def _align_bronze_schema(df: DataFrame) -> DataFrame:
+    """Ép tất cả các cột về đúng kiểu Unified chuẩn trước khi union nhiều file Parquet khác nguồn."""
+    exprs = []
+    existing = set(df.columns)
+    for col_name in UNIFIED_COLUMNS:
+        if col_name not in existing:
+            target_type = "double" if col_name == "rating" else ("bigint" if col_name == "helpful_votes" else "string")
+            exprs.append(F.lit(None).cast(target_type).alias(col_name))
+        elif col_name == "rating":
+            exprs.append(F.col(col_name).cast("double").alias(col_name))
+        elif col_name == "helpful_votes":
+            exprs.append(F.col(col_name).cast("double").cast("bigint").alias(col_name))
+        else:
+            exprs.append(F.col(col_name).cast("string").alias(col_name))
+    return df.select(*exprs)
+
+
+def _read_bronze_safely(spark: SparkSession, uri: str) -> DataFrame:
+    """Đọc Parquet từ HDFS/Local an toàn khi các file khác nhau về kiểu cột (vd: language=null/int vs string, helpful_votes=double vs int64).
+
+    Mỗi file batch riêng lẻ được đọc và ép kiểu về Unified Schema trước khi unionByName,
+    tránh lỗi Spark ParquetVectorUpdaterFactory: Expected int, Found BINARY.
+    """
+    try:
+        jvm = spark._jvm
+        jsc = spark._jsc
+        path = jvm.org.apache.hadoop.fs.Path(uri)
+        fs = path.getFileSystem(jsc.hadoopConfiguration())
+        if not fs.exists(path):
+            return spark.read.parquet(uri)
+        status = fs.getFileStatus(path)
+        if not status.isDirectory():
+            return _align_bronze_schema(spark.read.parquet(uri))
+
+        statuses = fs.listStatus(path)
+        named_files: List[str] = []
+        part_files: List[str] = []
+        sub_dirs: List[str] = []
+        for st in statuses:
+            name = st.getPath().getName()
+            if name.startswith("_") or name.startswith("."):
+                continue
+            full_uri = st.getPath().toString()
+            if st.isDirectory():
+                sub_dirs.append(full_uri)
+            elif name.endswith(".parquet"):
+                if name.startswith("part-"):
+                    part_files.append(full_uri)
+                else:
+                    named_files.append(full_uri)
+
+        dfs: List[DataFrame] = []
+        for f_uri in named_files:
+            dfs.append(_align_bronze_schema(spark.read.parquet(f_uri)))
+        if part_files:
+            dfs.append(_align_bronze_schema(spark.read.parquet(*part_files)))
+        for d_uri in sub_dirs:
+            dfs.append(_align_bronze_schema(spark.read.parquet(d_uri)))
+
+        if not dfs:
+            return spark.read.parquet(uri)
+
+        combined = dfs[0]
+        for nxt in dfs[1:]:
+            combined = combined.unionByName(nxt)
+        return combined
+    except Exception:
+        return spark.read.parquet(uri)
 
 
 def compute_gold_tables(silver_df: DataFrame) -> Dict[str, DataFrame]:
@@ -314,13 +479,18 @@ def run_batch_pipeline(
         except Exception:
             pass
 
+    lock_acquired = False
     try:
+        if not sync_mongo_only:
+            acquire_batch_lock(run_id)
+            lock_acquired = True
         delta_count = 0
+        affected_entity_keys: List[str] = []
         new_silver_written = False
         silver_exists = _spark_path_exists(spark_sess, eff_silver)
 
         if not sync_mongo_only:
-            bronze_raw = spark_sess.read.parquet(eff_bronze)
+            bronze_raw = _read_bronze_safely(spark_sess, eff_bronze)
             if sample_limit and sample_limit > 0:
                 bronze_raw = bronze_raw.limit(int(sample_limit))
 
@@ -333,13 +503,22 @@ def run_batch_pipeline(
             else:
                 delta_bronze = cleaned_bronze
 
-            delta_count = int(delta_bronze.count())
+            # Gom count + danh sách entity_key trong 1 lần scan duy nhất TRƯỚC khi ghi Silver
+            # để tránh Spark lazy re-evaluate left_anti (ra 0 dòng) sau khi đã append vào Silver.
+            agg_rows = (
+                delta_bronze.groupBy("entity_key")
+                .agg(F.count("*").alias("cnt"))
+                .collect()
+            )
+            delta_count = int(sum(int(r["cnt"]) for r in agg_rows))
+            affected_entity_keys = [str(r["entity_key"]) for r in agg_rows if r["entity_key"]]
 
             if delta_count > 0:
                 nlp_delta = apply_spark_nlp_pipeline(delta_bronze, model_path=cfg.nlp_model_path)
                 write_mode = "overwrite" if (full_refresh or not use_existing_silver) else "append"
                 (
-                    nlp_delta.write.mode(write_mode)
+                    nlp_delta.sortWithinPartitions("source_domain", "year_month")
+                    .write.mode(write_mode)
                     .partitionBy("source_domain", "year_month")
                     .parquet(eff_silver)
                 )
@@ -358,8 +537,10 @@ def run_batch_pipeline(
             if sync_mongo_only or full_refresh or not silver_exists:
                 silver_for_mongo = full_silver
             elif new_silver_written:
-                silver_for_mongo = spark_sess.read.parquet(eff_silver).join(
-                    delta_bronze.select("record_id"), on="record_id", how="inner"
+                silver_for_mongo = (
+                    full_silver.filter(F.col("entity_key").isin(affected_entity_keys))
+                    if affected_entity_keys
+                    else full_silver
                 )
             else:
                 silver_for_mongo = None
@@ -387,6 +568,29 @@ def run_batch_pipeline(
         if not skip_mongo:
             try:
                 finish_pipeline_run(run_id, status="succeeded", stats=summary, db=db)
+                if not sync_mongo_only:
+                    if eff_bronze.endswith(".parquet"):
+                        fname = eff_bronze.rstrip("/").split("/")[-1]
+                        record_bronze_file_processed(
+                            fname,
+                            hdfs_path=eff_bronze,
+                            new_rows=delta_count,
+                            run_id=run_id,
+                            db=db,
+                        )
+                    elif eff_bronze.startswith("hdfs://"):
+                        from src.ingestion.hdfs_uploader import list_hdfs_bronze_files
+
+                        for bf in list_hdfs_bronze_files(cfg):
+                            if not bf["file_name"].startswith("part-"):
+                                record_bronze_file_processed(
+                                    bf["file_name"],
+                                    hdfs_path=f"{cfg.hdfs_namenode_uri.rstrip('/')}{bf['hdfs_path']}",
+                                    size_mb=bf.get("size_mb", 0.0),
+                                    new_rows=delta_count,
+                                    run_id=run_id,
+                                    db=db,
+                                )
             except Exception:
                 pass
         return summary
@@ -398,8 +602,13 @@ def run_batch_pipeline(
                 pass
         raise
     finally:
+        if lock_acquired:
+            release_batch_lock()
         if own_spark:
-            spark_sess.stop()
+            try:
+                spark_sess.stop()
+            except Exception:
+                pass
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -427,7 +636,48 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=None,
         help="Giới hạn số bình luận có chữ lưu trên mỗi App trong MongoDB (mặc định lấy từ .env).",
     )
+    parser.add_argument(
+        "--all-unprocessed",
+        action="store_true",
+        help="Tự động kiểm tra danh sách file trên HDFS Bronze và chạy NLP lần lượt từng file chưa xử lý.",
+    )
     args = parser.parse_args(argv)
+
+    if args.all_unprocessed:
+        from src.ingestion.hdfs_uploader import list_hdfs_bronze_files
+
+        cfg = load_settings()
+        manifest = get_bronze_file_manifest()
+        bronze_files = [f for f in list_hdfs_bronze_files(cfg) if not f["file_name"].startswith("part-")]
+        pending = [f for f in bronze_files if f["file_name"] not in manifest]
+        results = []
+        for f in pending:
+            uri = f"{cfg.hdfs_namenode_uri.rstrip('/')}{f['hdfs_path']}"
+            print(f"[Batch Queue] Đang xử lý file chưa chạy NLP: {f['file_name']} ({f['size_mb']} MB)...")
+            res = run_batch_pipeline(
+                bronze_uri=uri,
+                silver_uri=args.silver_uri,
+                gold_uri=args.gold_uri,
+                full_refresh=False,
+                sync_mongo_only=False,
+                skip_mongo=args.skip_mongo,
+                sample_limit=args.sample_limit,
+                max_serving_reviews_per_app=args.max_serving_reviews_per_app,
+                settings=cfg,
+            )
+            results.append({"file_name": f["file_name"], **res})
+        print(
+            json.dumps(
+                {
+                    "mode": "all_unprocessed",
+                    "processed_files": len(results),
+                    "results": results,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
 
     result = run_batch_pipeline(
         bronze_uri=args.bronze_uri,

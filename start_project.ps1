@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Khoi chay tron bo He thong Nhom 12 Big Data (Docker + MongoDB + Kafka + Hadoop HDFS + Adaptive Streaming + Streamlit UI) chi bang 1 lenh.
 .EXAMPLE
@@ -37,7 +37,7 @@ function Find-ProjectPythonProcess([string]$Pattern) {
 }
 
 Write-Host "==================================================================" -ForegroundColor Cyan
-Write-Host "  NHOM 12 BIG DATA — KHOI DONG TOAN BO HE THONG (1 LENH)" -ForegroundColor Cyan
+Write-Host "  NHOM 12 BIG DATA - KHOI DONG TOAN BO HE THONG (1 LENH)" -ForegroundColor Cyan
 Write-Host "==================================================================" -ForegroundColor Cyan
 
 # 1. Kiem tra & tu dong mo Docker Desktop neu chua chay, sau do bat MongoDB + Zookeeper + Kafka
@@ -49,7 +49,7 @@ if ($LASTEXITCODE -eq 0) {
 } else {
     $dockerExe = "C:\Program Files\Docker\Docker\Docker Desktop.exe"
     if (Test-Path $dockerExe) {
-        Write-Host "  -> Docker Desktop chua mo — dang tu dong khoi dong Docker Desktop..." -ForegroundColor Yellow
+        Write-Host "  -> Docker Desktop chua mo - dang tu dong khoi dong Docker Desktop..." -ForegroundColor Yellow
         Start-Process $dockerExe
         for ($i = 0; $i -lt 45; $i++) {
             Start-Sleep -Seconds 2
@@ -88,32 +88,35 @@ if (-not $NoStreaming) {
     }
 }
 
-# 2. Khoi dong Hadoop HDFS
+# 2. Khoi dong Hadoop HDFS va cho thoat SafeMode (san sang ghi checkpoint)
 Write-Host "`n[2/4] Kiem tra & khoi dong Hadoop HDFS..." -ForegroundColor Yellow
 $hdfsStatus = & $PythonExe -m src.ingestion.hdfs_uploader --status | ConvertFrom-Json
-if ($hdfsStatus.online) {
-    Write-Host "  [OK] HDFS da ONLINE san tai $($hdfsStatus.namenode_uri) (Live Nodes: $($hdfsStatus.live_datanodes))." -ForegroundColor Green
+if ($hdfsStatus.online -and (-not $hdfsStatus.safemode)) {
+    Write-Host "  [OK] HDFS da ONLINE va thoat SafeMode tai $($hdfsStatus.namenode_uri) (Live Nodes: $($hdfsStatus.live_datanodes))." -ForegroundColor Green
 } else {
-    if (Test-Path "D:\hadoop-3.3.6\sbin\start-dfs.cmd") {
-        Write-Host "  -> Dang bat start-dfs.cmd..."
-        & "D:\hadoop-3.3.6\sbin\start-dfs.cmd"
-        $okHdfs = $false
-        for ($i = 0; $i -lt 15; $i++) {
-            Start-Sleep -Seconds 2
-            $st = & $PythonExe -m src.ingestion.hdfs_uploader --status | ConvertFrom-Json
-            if ($st.online) {
-                $hdfsStatus = $st
-                $okHdfs = $true
-                break
-            }
-        }
-        if ($okHdfs) {
-            Write-Host "  [OK] HDFS da ONLINE tai $($hdfsStatus.namenode_uri)." -ForegroundColor Green
+    if (-not $hdfsStatus.online) {
+        if (Test-Path "D:\hadoop-3.3.6\sbin\start-dfs.cmd") {
+            Write-Host "  -> Dang bat start-dfs.cmd..."
+            & "D:\hadoop-3.3.6\sbin\start-dfs.cmd"
         } else {
-            Write-Host "  [Canh bao] HDFS chua phan hoi sau 30s — hay kiem tra 2 cua so NameNode/DataNode." -ForegroundColor DarkYellow
+            Write-Host "  [Canh bao] Khong tim thay D:\hadoop-3.3.6\sbin\start-dfs.cmd." -ForegroundColor DarkYellow
         }
+    }
+    Write-Host "  -> Dang cho HDFS Online va thoat SafeMode..."
+    $okHdfs = $false
+    for ($i = 0; $i -lt 30; $i++) {
+        Start-Sleep -Seconds 2
+        $st = & $PythonExe -m src.ingestion.hdfs_uploader --status | ConvertFrom-Json
+        if ($st.online -and (-not $st.safemode)) {
+            $hdfsStatus = $st
+            $okHdfs = $true
+            break
+        }
+    }
+    if ($okHdfs) {
+        Write-Host "  [OK] HDFS da ONLINE va san sang ghi tai $($hdfsStatus.namenode_uri) (Live Nodes: $($hdfsStatus.live_datanodes))." -ForegroundColor Green
     } else {
-        Write-Host "  [Canh bao] Khong tim thay D:\hadoop-3.3.6\sbin\start-dfs.cmd." -ForegroundColor DarkYellow
+        Write-Host "  [Canh bao] HDFS van dang o SafeMode hoac chua phan hoi sau 60s." -ForegroundColor DarkYellow
     }
 }
 

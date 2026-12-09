@@ -29,6 +29,7 @@ from src.processing.spark_batch_job import (
     _spark_path_exists,
     compute_gold_tables,
     sync_spark_outputs_to_mongo,
+    wait_for_batch_lock,
 )
 from src.processing.spark_session import create_spark_session
 from src.serving.mongo_client import finish_pipeline_run, start_pipeline_run
@@ -84,24 +85,28 @@ def process_streaming_micro_batch(
             pass
 
     try:
-        # 1. Lưu nối tiếp bản ghi thô 17 cột vào HDFS Bronze
-        materialized_delta.select(*UNIFIED_COLUMNS).write.mode("append").parquet(bronze_uri)
+        # Chờ nếu PySpark Batch đang ghi HDFS Silver để không xóa nhầm thư mục _temporary/
+        wait_for_batch_lock()
+
+        # 1. Lưu nối tiếp bản ghi thô 17 cột vào HDFS Bronze (coalesce(1) để tránh đẻ 16 file nhỏ mỗi đợt)
+        materialized_delta.select(*UNIFIED_COLUMNS).coalesce(1).write.mode("append").parquet(bronze_uri)
 
         # 2. Chạy NLP SVM phân tán, materialize trước rồi mới ghi nối tiếp vào HDFS Silver
         nlp_df = apply_spark_nlp_pipeline(materialized_delta, model_path=settings.nlp_model_path).cache()
         nlp_df.count()
         affected_keys = [r["entity_key"] for r in nlp_df.select("entity_key").distinct().collect()]
-        nlp_df.write.mode("append").partitionBy("source_domain", "year_month").parquet(silver_uri)
+        nlp_df.coalesce(1).write.mode("append").partitionBy("source_domain", "year_month").parquet(silver_uri)
 
-        # 3. Tính lại Gold metrics cho các App vừa có bình luận mới từ toàn bộ dữ liệu Silver của các App đó
+        # 3. Tính lại Gold metrics CHỈ cho các App vừa có bình luận mới (nhanh gấp 20x so với quét toàn bộ Silver)
         full_silver = spark.read.parquet(silver_uri)
         affected_silver = full_silver.filter(F.col("entity_key").isin(affected_keys))
         affected_gold = compute_gold_tables(affected_silver)
 
-        # Cập nhật bảng tổng hợp Gold trên HDFS nếu cần
-        full_gold = compute_gold_tables(full_silver)
-        for tbl_name, tbl_df in full_gold.items():
-            tbl_df.write.mode("overwrite").parquet(f"{gold_uri.rstrip('/')}/{tbl_name}")
+        # Chỉ khởi tạo HDFS Gold lần đầu nếu chưa tồn tại (cập nhật Gold toàn cục do Batch đảm nhiệm)
+        if not _spark_path_exists(spark, f"{gold_uri.rstrip('/')}/app_scorecards"):
+            full_gold = compute_gold_tables(full_silver)
+            for tbl_name, tbl_df in full_gold.items():
+                tbl_df.write.mode("overwrite").parquet(f"{gold_uri.rstrip('/')}/{tbl_name}")
 
         mongo_stats = None
         if not skip_mongo:

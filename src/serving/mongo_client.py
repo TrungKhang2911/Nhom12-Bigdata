@@ -2,6 +2,7 @@ import hashlib
 import json
 import math
 from datetime import datetime, timezone
+from typing import Any, Dict
 
 from pymongo import MongoClient, UpdateOne
 
@@ -678,5 +679,117 @@ def bulk_upsert_silver_reviews(review_docs, batch_size=2500, run_id=None, db=Non
         "processed": total_processed,
         "upserted": total_upserted,
         "modified": total_modified,
+    }
+
+
+def record_bronze_file_processed(
+    file_name: str,
+    *,
+    hdfs_path: str = "",
+    size_mb: float = 0.0,
+    new_rows: int = 0,
+    run_id: str = "",
+    db=None,
+) -> None:
+    """Đánh dấu 1 file Parquet trên HDFS Bronze đã chạy NLP thành công."""
+    if not file_name:
+        return
+    db = db if db is not None else _get_db()
+    now = _now()
+    db.bronze_manifest.update_one(
+        {"_id": file_name},
+        {
+            "$set": {
+                "file_name": file_name,
+                "hdfs_path": hdfs_path,
+                "size_mb": float(size_mb or 0.0),
+                "last_new_rows": int(new_rows or 0),
+                "last_run_id": run_id,
+                "processed_at": now,
+                "status": "processed",
+            }
+        },
+        upsert=True,
+    )
+
+
+def get_bronze_file_manifest(db=None) -> Dict[str, Dict[str, Any]]:
+    """Trả về map {file_name: info} các file Bronze đã chạy NLP thành công (gộp cả lịch sử pipeline_runs)."""
+    db = db if db is not None else _get_db()
+    manifest: Dict[str, Dict[str, Any]] = {}
+    try:
+        for doc in db.bronze_manifest.find({}):
+            manifest[str(doc["_id"])] = doc
+    except Exception:
+        pass
+
+    # Suy luận thêm từ lịch sử pipeline_runs cũ đã succeeded với --bronze-uri trỏ vào 1 file cụ thể
+    try:
+        for r in db.pipeline_runs.find(
+            {"stage": "spark_batch_etl_nlp", "status": "succeeded"},
+            {"_id": 1, "metadata": 1, "stats": 1, "finished_at": 1, "started_at": 1},
+        ):
+            b_uri = (r.get("metadata") or {}).get("bronze_uri") or (r.get("stats") or {}).get("bronze_uri") or ""
+            if isinstance(b_uri, str) and b_uri.endswith(".parquet"):
+                fname = b_uri.rstrip("/").split("/")[-1]
+                if fname and fname not in manifest:
+                    manifest[fname] = {
+                        "_id": fname,
+                        "file_name": fname,
+                        "hdfs_path": b_uri,
+                        "last_new_rows": int((r.get("stats") or {}).get("new_rows_processed_by_nlp", 0)),
+                        "last_run_id": r.get("_id"),
+                        "processed_at": r.get("finished_at") or r.get("started_at"),
+                        "status": "processed",
+                    }
+    except Exception:
+        pass
+    return manifest
+
+
+def trim_serving_reviews_per_app(max_per_app: int = 200, db=None) -> Dict[str, int]:
+    """Cắt gọn collection `reviews` trong MongoDB để mỗi App chỉ giữ tối đa `max_per_app` bình luận tiêu biểu nhất.
+
+    Ưu tiên giữ các bình luận có `helpful_votes` cao nhất và `review_time` mới nhất.
+    Không ảnh hưởng đến bảng điểm `entities` hay biểu đồ `daily_metrics`.
+    """
+    cap = max(1, int(max_per_app))
+    db = db if db is not None else _get_db()
+
+    over_apps = list(
+        db.reviews.aggregate(
+            [
+                {"$group": {"_id": "$entity_key", "cnt": {"$sum": 1}}},
+                {"$match": {"cnt": {"$gt": cap}}},
+            ],
+            allowDiskUse=True,
+        )
+    )
+
+    apps_trimmed = 0
+    deleted_total = 0
+    for row in over_apps:
+        ek = row["_id"]
+        # Lấy danh sách _id cần XÓA (bỏ qua top `cap` theo helpful_votes giảm dần, review_time giảm dần)
+        excess_cursor = (
+            db.reviews.find({"entity_key": ek}, {"_id": 1})
+            .sort([("helpful_votes", -1), ("review_time", -1)])
+            .skip(cap)
+        )
+        excess_ids = [doc["_id"] for doc in excess_cursor]
+        if not excess_ids:
+            continue
+        for start in range(0, len(excess_ids), 5000):
+            chunk = excess_ids[start : start + 5000]
+            res = db.reviews.delete_many({"_id": {"$in": chunk}})
+            deleted_total += int(res.deleted_count)
+        apps_trimmed += 1
+
+    remaining = int(db.reviews.estimated_document_count())
+    return {
+        "max_per_app": cap,
+        "apps_trimmed": apps_trimmed,
+        "deleted_reviews": deleted_total,
+        "remaining_reviews": remaining,
     }
 

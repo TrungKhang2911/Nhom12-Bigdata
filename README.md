@@ -90,75 +90,48 @@ Nhom12-Bigdata/
 
 ---
 
-## 3. Hướng dẫn Chạy Hệ thống (Windows PowerShell)
+## 3. Hướng dẫn Chạy & Tắt Hệ thống (Windows PowerShell)
+
+### Chạy & Tắt toàn bộ hệ thống chỉ bằng 1 lệnh duy nhất (Khuyên dùng)b
+> Hệ thống tự động mở Docker Desktop (nếu chưa bật), khởi động MongoDB + Kafka, bật Hadoop HDFS và chờ thoát SafeMode, bật Adaptive Producer + Spark Structured Streaming, và mở giao diện Web tại `http://localhost:8501`. Dữ liệu cũ luôn được giữ nguyên, **không cần nạp lại từ đầu**.
+
+```powershell
+# Bật trọn gói toàn bộ dự án (Docker + HDFS + Adaptive Streaming + Web UI):
+.\start_project.ps1
+
+# (Tùy chọn) Chỉ bật MongoDB + HDFS + Web UI (không bật Streaming):
+.\start_project.ps1 -NoStreaming
+
+# (Tùy chọn) Bật kèm giao diện Crawl dữ liệu đa luồng tại http://localhost:8502:
+.\start_project.ps1 -WithCrawlerUI
+
+# Tắt an toàn toàn bộ hệ thống (Web + Streaming + HDFS + Docker, GIỮ NGUYÊN 100% dữ liệu):
+.\stop_project.ps1
+```
 
 ### Yêu cầu môi trường
 - **Python 3.10.x** (sử dụng `.venv` trong thư mục dự án).
 - **Java JDK 8** (`D:\Java\jdk8`) & **Apache Hadoop 3.3.6** (`D:\hadoop-3.3.6` kèm `winutils.exe` / `hadoop.dll`).
 - **Docker Desktop** (chạy MongoDB 7.0, Kafka và Zookeeper cục bộ).
 
-### Bước 1: Khởi chạy trọn gói dữ liệu Parquet lên HDFS → PySpark NLP → MongoDB
+### Các lệnh nâng cao (chỉ dùng khi nạp dữ liệu lần đầu hoặc chạy lẻ từng phần)
 ```powershell
-# Cách tự động bằng 1 lệnh (bật MongoDB + bật HDFS + đẩy Parquet + chạy Spark Incremental NLP):
+# 1. Nạp dữ liệu lần đầu tiên (đẩy toàn bộ Parquet local lên HDFS Bronze -> chạy PySpark Batch NLP -> MongoDB):
 .\scripts\run_batch_pipeline.ps1
 
-# (Tùy chọn) Nếu muốn chạy kiểm thử nhanh trên 20.000 dòng đầu tiên trước khi chạy toàn bộ 1,8 triệu dòng:
-.\scripts\run_batch_pipeline.ps1 -SampleLimit 20000
-```
-
-### Bước 2: Mở Giao diện Web Tra cứu & Đánh giá Ứng dụng
-```powershell
-.\.venv\Scripts\streamlit.exe run src\ui\app.py
-```
-
-### Bước 3: Bật cơ chế Adaptive Streaming tự cập nhật qua Kafka
-```powershell
-# Chạy liên tục ở chế độ nền (tự động quét các App đến hạn 10p / 30p / 120p):
-.\scripts\run_streaming_pipeline.ps1
-
-# Hoặc chạy kiểm thử 1 chu kỳ Streaming duy nhất rồi tự dừng:
+# 2. Chạy thử 1 chu kỳ Streaming ngay lập tức (bỏ qua thời gian chờ lịch hẹn):
 .\scripts\run_streaming_pipeline.ps1 -Once -ForceAll
+
+# 3. Chỉ đồng bộ lại MongoDB từ tầng HDFS Silver có sẵn (không chạy lại NLP):
+.\.venv\Scripts\python.exe -m src.processing.spark_batch_job --sync-mongo-only --max-serving-reviews-per-app 3000
 ```
-
-### Mở lại hệ thống ở các lần sau (KHÔNG cần nạp lại dữ liệu)
-```powershell
-# 1. Bật MongoDB Local (dữ liệu cũ trong volume vẫn còn nguyên)
-docker compose up -d mongodb
-
-# 2. (Tùy chọn) Bật lại HDFS nếu muốn xem Web UI 9870 / nạp thêm file / chạy Streaming
-D:\hadoop-3.3.6\sbin\start-dfs.cmd
-
-# 3. Mở giao diện Web Tra cứu & Đánh giá App
-.\.venv\Scripts\streamlit.exe run src\ui\app.py
-
-# (Tùy chọn) Mở giao diện Crawl dữ liệu đa luồng riêng
-.\.venv\Scripts\streamlit.exe run src\ui\crawler_ui.py
-```
-
-### Tắt toàn bộ hệ thống an toàn (GIỮ NGUYÊN 100% dữ liệu & NameNode)
-1. Ở các cửa sổ đang chạy `streamlit`, `periodic_producer.py` hoặc `spark_streaming_job.py`: bấm **`Ctrl + C`** để dừng êm.
-2. Chạy script tắt nhanh cả Hadoop HDFS và Docker:
-   ```powershell
-   .\scripts\stop_all.ps1
-   ```
-   *(Hoặc chạy thủ công từng lệnh theo thứ tự)*:
-   ```powershell
-   # Tắt Hadoop HDFS an toàn (không làm mất NameNode / dữ liệu)
-   D:\hadoop-3.3.6\sbin\stop-dfs.cmd
-
-   # Tắt MongoDB, Kafka, Zookeeper (KHÔNG dùng cờ -v kẻo xóa sạch volume DB!)
-   docker compose stop
-
-   # Kiểm tra lại không còn NameNode/DataNode đang chạy
-   D:\Java\jdk8\bin\jps.exe -l
-   ```
 
 ---
 
 ## 4. Hướng dẫn Mở rộng Dữ liệu & Thêm Máy Mới vào Cụm
 
 ### 4.1. Nạp thêm file Parquet ngoài luồng (tự crawl thêm hoặc gộp từ thành viên khác)
-- **Cách 1 (Trên Web UI):** Mở tab **⚡ 3. Hạ tầng HDFS, Streaming & Nạp Dữ liệu**, chọn file `.parquet` (hoặc chép file vào `data/incoming/`) → bấm **Đẩy lên HDFS Bronze** → bấm **Chạy PySpark Incremental NLP**.
+- **Cách 1 (Trên Web UI):** Mở **Tab 1 (`🛠️ 1. Giám sát Hạ tầng, 3 Tầng Dữ liệu & Streaming`)** → mục **📥 5. Nạp Thêm Dữ Liệu Parquet Ngoài Luồng**, chọn file `.parquet` (hoặc chép file vào `data/incoming/`) → bấm **1️⃣ Đẩy Parquet lên HDFS Bronze** → bấm **2️⃣ Chạy PySpark Incremental NLP**.
 - **Cách 2 (Bằng dòng lệnh):**
   ```powershell
   .\.venv\Scripts\python.exe -m src.ingestion.hdfs_uploader --file D:\path\to\google_play_son.parquet

@@ -3,6 +3,7 @@
 __pycache__/
 *.py[cod]
 .env
+mongo-keyfile
 .runtime_pids.json
 .batch_running.lock
 .pytest_cache/

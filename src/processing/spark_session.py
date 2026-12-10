@@ -73,6 +73,17 @@ def create_spark_session(
         .config("spark.python.worker.reuse", "true")
     )
 
+    if eff_master.startswith("spark://"):
+        driver_host = os.getenv("SPARK_DRIVER_HOST") or cfg.hdfs_host
+        if driver_host and driver_host not in ("localhost", "127.0.0.1"):
+            builder = (
+                builder.config("spark.driver.host", driver_host)
+                .config("spark.driver.bindAddress", "0.0.0.0")
+            )
+        builder = builder.config(
+            "spark.executor.memory", os.getenv("SPARK_EXECUTOR_MEMORY", "3g")
+        )
+
     if use_hdfs_default_fs and cfg.hdfs_namenode_uri:
         builder = builder.config("spark.hadoop.fs.defaultFS", cfg.hdfs_namenode_uri)
         # Bỏ kiểm tra hostname reverse DNS khi kết nối DataNode từ xa qua Tailscale

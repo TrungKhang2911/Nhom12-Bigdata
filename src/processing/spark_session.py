@@ -88,6 +88,8 @@ def create_spark_session(
         builder = builder.config("spark.hadoop.fs.defaultFS", cfg.hdfs_namenode_uri)
         # Bỏ kiểm tra hostname reverse DNS khi kết nối DataNode từ xa qua Tailscale
         builder = builder.config("spark.hadoop.dfs.client.use.datanode.hostname", "false")
+        # Đồng bộ hệ số nhân bản HDFS với cụm Tailscale (mặc định 2 thay vì 3 của Hadoop client)
+        builder = builder.config("spark.hadoop.dfs.replication", os.getenv("HDFS_REPLICATION", "2"))
 
     if include_kafka:
         builder = builder.config("spark.jars.packages", KAFKA_SPARK_PACKAGE)

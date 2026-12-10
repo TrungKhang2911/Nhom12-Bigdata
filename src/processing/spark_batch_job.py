@@ -759,6 +759,129 @@ def compact_bronze_streaming_files(
             pass
 
 
+def _count_parquet_files_recursive(fs, root_path) -> int:
+    """Đếm tổng số file .parquet đệ quy trong một thư mục HDFS."""
+    count = 0
+    it = fs.listFiles(root_path, True)
+    while it.hasNext():
+        st = it.next()
+        if st.getPath().getName().endswith(".parquet"):
+            count += 1
+    return count
+
+
+def compact_silver_files(
+    *,
+    silver_uri: Optional[str] = None,
+    keep_backup: bool = False,
+    skip_mongo: bool = False,
+    settings: Optional[Settings] = None,
+) -> Dict[str, Any]:
+    """Gom hàng chục nghìn file nhỏ trong HDFS Silver về ~1 file/phân vùng bằng Atomic Swap an toàn.
+
+    Quy trình an toàn tuyệt đối (không bao giờ mất dữ liệu nếu crash giữa chừng):
+    1. Đọc toàn bộ Silver, đếm `before_rows` & `before_files`.
+    2. `repartition("source_domain", "year_month").sortWithinPartitions(...)` ghi sang thư mục tạm `_compacted_<ts>`.
+    3. Đọc lại thư mục tạm, đối chiếu `after_rows == before_rows` (khớp 100% mới cho đổi tên).
+    4. Atomic Swap trên HDFS: `reviews` -> `reviews_backup_<ts>`, `_compacted_<ts>` -> `reviews`.
+    5. Xóa thư mục backup cũ để giải phóng dung lượng & block NameNode.
+    """
+    cfg = settings or load_settings()
+    eff_silver = (silver_uri or cfg.hdfs_silver_uri).rstrip("/")
+    use_hdfs = eff_silver.startswith("hdfs://")
+    t0 = time.perf_counter()
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    run_id = f"compact_silver_{stamp}"
+
+    spark_sess = create_spark_session(
+        "Nhom12-Silver-Compaction", settings=cfg, use_hdfs_default_fs=use_hdfs
+    )
+    lock_acquired = False
+    try:
+        acquire_batch_lock(run_id, use_mongo=not skip_mongo)
+        lock_acquired = True
+
+        jvm = spark_sess._jvm
+        jsc = spark_sess._jsc
+        silver_path = jvm.org.apache.hadoop.fs.Path(eff_silver)
+        fs = silver_path.getFileSystem(jsc.hadoopConfiguration())
+        if not fs.exists(silver_path):
+            return {"status": "skipped", "message": f"Không tìm thấy {eff_silver}"}
+
+        before_files = _count_parquet_files_recursive(fs, silver_path)
+        silver_df = spark_sess.read.parquet(eff_silver)
+        before_rows = int(silver_df.count())
+
+        tmp_uri = f"{eff_silver}_compacted_{stamp}"
+        tmp_path = jvm.org.apache.hadoop.fs.Path(tmp_uri)
+        backup_path = jvm.org.apache.hadoop.fs.Path(f"{eff_silver}_backup_{stamp}")
+
+        print(
+            f"[Silver Compaction] Bắt đầu gom {before_files:,} files ({before_rows:,} rows) -> {tmp_uri} (ghi rep=1 cục bộ cho nhanh, swap xong mới nhân bản rep=2)...",
+            flush=True,
+        )
+        # Ghi bản tạm bằng rep=1 cục bộ trên Máy 1 để không nghẽn mạng Tailscale khi Spark ghi 6.9 GB
+        spark_sess.conf.set("spark.hadoop.dfs.replication", "1")
+        jsc.hadoopConfiguration().set("dfs.replication", "1")
+        (
+            silver_df.repartition("source_domain", "year_month")
+            .sortWithinPartitions("source_domain", "year_month")
+            .write.mode("overwrite")
+            .partitionBy("source_domain", "year_month")
+            .parquet(tmp_uri)
+        )
+
+        after_rows = int(spark_sess.read.parquet(tmp_uri).count())
+        after_files = _count_parquet_files_recursive(fs, tmp_path)
+        if after_rows != before_rows:
+            fs.delete(tmp_path, True)
+            raise RuntimeError(
+                f"Hủy swap vì lệch số dòng! before_rows={before_rows}, after_rows={after_rows}"
+            )
+
+        if not fs.rename(silver_path, backup_path):
+            fs.delete(tmp_path, True)
+            raise RuntimeError(f"Không thể đổi tên {eff_silver} sang backup.")
+
+        if not fs.rename(tmp_path, silver_path):
+            fs.rename(backup_path, silver_path)
+            raise RuntimeError(f"Không thể đổi tên {tmp_uri} sang {eff_silver}; đã rollback về bản cũ.")
+
+        if not keep_backup:
+            fs.delete(backup_path, True)
+
+        # Đặt lại hệ số nhân bản chuẩn cụm (mặc định 2) cho ~400 file mới gọn gàng (HDFS tự chia 50/50 sang 2 máy kia)
+        target_rep = int(os.getenv("HDFS_REPLICATION", "2"))
+        if use_hdfs and target_rep > 1:
+            it_rep = fs.listFiles(silver_path, True)
+            while it_rep.hasNext():
+                st_rep = it_rep.next()
+                if st_rep.getPath().getName().endswith(".parquet"):
+                    fs.setReplication(st_rep.getPath(), target_rep)
+
+        elapsed = round(time.perf_counter() - t0, 2)
+        reduced_pct = round((1.0 - (after_files / max(1, before_files))) * 100.0, 2)
+        return {
+            "status": "succeeded",
+            "silver_uri": eff_silver,
+            "before_files": before_files,
+            "after_files": after_files,
+            "files_reduced_pct": reduced_pct,
+            "before_rows": before_rows,
+            "after_rows": after_rows,
+            "target_replication": target_rep,
+            "backup_retained": backup_path.toString() if keep_backup else None,
+            "elapsed_seconds": elapsed,
+        }
+    finally:
+        if lock_acquired:
+            release_batch_lock(use_mongo=not skip_mongo)
+        try:
+            spark_sess.stop()
+        except Exception:
+            pass
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Chạy PySpark Batch / Incremental Batch ETL + NLP SVM trên HDFS và đồng bộ MongoDB."
@@ -794,10 +917,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Gộp tất cả file nhỏ `part-*.parquet` từ Streaming trên HDFS Bronze thành 1 file gọn duy nhất.",
     )
+    parser.add_argument(
+        "--compact-silver",
+        action="store_true",
+        help="Gom hàng nghìn file nhỏ trong HDFS Silver về ~1 file/phân vùng (source_domain, year_month) bằng Atomic Swap an toàn.",
+    )
     args = parser.parse_args(argv)
 
     if args.compact:
         res = compact_bronze_streaming_files(bronze_uri=args.bronze_uri)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.compact_silver:
+        res = compact_silver_files(silver_uri=args.silver_uri, skip_mongo=args.skip_mongo)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 

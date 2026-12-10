@@ -43,6 +43,8 @@ from src.serving.mongo_client import (
 from src.serving.query_service import (
     get_app_daily_timeline,
     get_app_detail,
+    get_persona_cluster_summary,
+    get_recent_anomaly_alerts,
     get_streaming_activity_summary,
     get_system_overview,
     list_recent_pipeline_runs,
@@ -168,8 +170,58 @@ def _render_Explorer_tab() -> None:
         )
         return
 
+    # Phân cụm K-Means & Cảnh báo bão tiêu cực (Data Mining Insights)
+    try:
+        clusters = get_persona_cluster_summary()
+        anomaly_alerts = get_recent_anomaly_alerts(limit=10)
+    except Exception:
+        clusters = []
+        anomaly_alerts = []
+
+    if clusters or anomaly_alerts:
+        with st.expander("🧠 Khai phá Dữ liệu: Phân cụm K-Means (App Personas) & 🚨 Cảnh báo Bão Tiêu Cực", expanded=False):
+            dm_c1, dm_c2 = st.columns([1.25, 1.0])
+            with dm_c1:
+                st.markdown("**📊 Phân bổ Cụm Chân dung Ứng dụng (K-Means)**")
+                if clusters:
+                    c_df = pd.DataFrame(
+                        [
+                            {
+                                "Cụm K-Means": c.get("cluster_label") or c.get("cluster_code"),
+                                "Số App": int(c.get("app_count", 0)),
+                                "Sao TB": float(c.get("avg_rating", 0.0)),
+                                "Trust Score": float(c.get("avg_trust_score", 0.0)),
+                                "% Khen": float(c.get("avg_pos_pct", 0.0)),
+                                "% Chê": float(c.get("avg_neg_pct", 0.0)),
+                            }
+                            for c in clusters
+                        ]
+                    )
+                    st.dataframe(c_df, use_container_width=True, hide_index=True)
+                else:
+                    st.info("Chưa có dữ liệu phân cụm K-Means. Hãy chạy Data Mining ở Tab Quản trị.")
+            with dm_c2:
+                st.markdown("**🚨 Top 10 Cảnh báo Bão Bình luận Tiêu cực gần nhất**")
+                if anomaly_alerts:
+                    a_rows = []
+                    for doc in anomaly_alerts:
+                        anom = (doc.get("data_mining") or {}).get("anomaly_summary") or {}
+                        sc_a = doc.get("scorecard") or {}
+                        a_rows.append(
+                            {
+                                "Ứng dụng": doc.get("item_name") or doc.get("item_id"),
+                                "Ngày bão mới nhất": anom.get("latest_anomaly_date", ""),
+                                "Số ngày bão": int(anom.get("anomaly_days_count", 0)),
+                                "Max Z-Score": round(float(anom.get("max_zscore", 0.0)), 2),
+                                "% Chê": round(float(sc_a.get("neg_pct", 0.0)), 1),
+                            }
+                        )
+                    st.dataframe(pd.DataFrame(a_rows), use_container_width=True, hide_index=True)
+                else:
+                    st.info("Chưa phát hiện cảnh báo bất thường nào.")
+
     st.divider()
-    f1, f2, f3, f4 = st.columns([2.4, 1.2, 1.3, 1.5])
+    f1, f2, f3, f4, f5 = st.columns([2.1, 1.0, 1.1, 1.35, 1.35])
     with f1:
         q = st.text_input(
             "🔎 Tìm kiếm theo tên App, Package ID hoặc Nhà phát triển (hỗ trợ không dấu)",
@@ -190,6 +242,14 @@ def _render_Explorer_tab() -> None:
             format_func=lambda x: "Tất cả thể loại" if x == "all" else x,
         )
     with f4:
+        cluster_map = {c["cluster_code"]: f"{c['cluster_label']} ({c['app_count']:,})" for c in clusters if c.get("cluster_code")}
+        cluster_opts = ["all", *list(cluster_map.keys())]
+        sel_cluster = st.selectbox(
+            "🧠 Cụm K-Means",
+            options=cluster_opts,
+            format_func=lambda x: "Tất cả cụm K-Means" if x == "all" else cluster_map.get(x, x),
+        )
+    with f5:
         sort_by = st.selectbox(
             "Sắp xếp theo",
             options=["total_reviews", "trust_score", "pos_pct", "neg_pct", "avg_rating", "gap"],
@@ -207,6 +267,7 @@ def _render_Explorer_tab() -> None:
         query=q,
         source_domain=sel_plat,
         category=sel_cat,
+        cluster_code=sel_cluster,
         sort_by=sort_by,
         limit=200,
     )
@@ -235,11 +296,13 @@ def _render_Explorer_tab() -> None:
     for a in apps:
         sc = a.get("scorecard", {})
         st_meta = a.get("streaming", {})
+        persona = (a.get("data_mining") or {}).get("persona") or {}
         rows.append(
             {
                 "entity_key": a["_id"],
                 "Tên Ứng dụng": a.get("item_name") or a["item_id"],
                 "Package / ID": a["item_id"],
+                "Cụm K-Means": persona.get("cluster_label") or "Chưa phân cụm",
                 "Thể loại": a.get("category") or "Khác",
                 "Nhà phát triển": a.get("brand_or_developer") or "",
                 "Tổng đánh giá": int(sc.get("total_reviews", 0)),
@@ -351,6 +414,24 @@ def _render_app_detail_tab() -> None:
         f"Chu kỳ tự cập nhật Streaming: **{st_meta.get('adaptive_interval_minutes', 120)} phút/lần**"
     )
 
+    dm = detail.get("data_mining") or {}
+    persona = dm.get("persona") or {}
+    anom_sum = dm.get("anomaly_summary") or {}
+    if persona or (anom_sum.get("anomaly_days_count", 0) > 0):
+        b1, b2 = st.columns([1.2, 1.0])
+        with b1:
+            if persona:
+                p_label = persona.get("cluster_label") or persona.get("cluster_code") or "N/A"
+                p_code = persona.get("cluster_code") or ""
+                st.info(f"🧠 **Chân dung K-Means:** **{p_label}** (`{p_code}`)")
+        with b2:
+            anom_days = int(anom_sum.get("anomaly_days_count", 0))
+            if anom_days > 0:
+                st.warning(
+                    f"🚨 **Cảnh báo Bão Tiêu cực:** Phát hiện **{anom_days} ngày** bất thường "
+                    f"(gần nhất: `{anom_sum.get('latest_anomaly_date', 'N/A')}`, Max Z-Score: `{float(anom_sum.get('max_zscore', 0)):.2f}`)"
+                )
+
     m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("⭐ Điểm Sao TB", f"{sc.get('avg_rating', 0.0):.2f} / 5.0", f"{sc.get('total_reviews', 0):,} lượt đánh giá")
     m2.metric("🏆 Điểm Tin Cậy NLP", f"{sc.get('trust_score', 0.0):.1f} / 100")
@@ -435,6 +516,31 @@ def _render_app_detail_tab() -> None:
             st.plotly_chart(fig_asp, use_container_width=True)
         else:
             st.info("Chưa có dữ liệu bóc tách khía cạnh cho ứng dụng này.")
+
+    # Cụm từ Khen / Chê nổi bật (N-gram Data Mining)
+    top_pos_p = dm.get("top_pos_phrases") or []
+    top_neg_p = dm.get("top_neg_phrases") or []
+    if top_pos_p or top_neg_p:
+        st.subheader("💬 Cụm từ Khen & Chê Nổi bật (N-gram Mining)")
+        ng1, ng2 = st.columns(2)
+        with ng1:
+            st.markdown("**🟢 Người dùng hay khen:**")
+            if top_pos_p:
+                pos_tags = "  ".join(
+                    [f"`{p.get('phrase', '')}` ({int(p.get('count', 0))})" for p in top_pos_p[:10]]
+                )
+                st.markdown(pos_tags)
+            else:
+                st.caption("Chưa có cụm từ tích cực nổi bật.")
+        with ng2:
+            st.markdown("**🔴 Người dùng hay phàn nàn:**")
+            if top_neg_p:
+                neg_tags = "  ".join(
+                    [f"`{p.get('phrase', '')}` ({int(p.get('count', 0))})" for p in top_neg_p[:10]]
+                )
+                st.markdown(neg_tags)
+            else:
+                st.caption("Chưa có cụm từ phàn nàn nổi bật.")
 
     # Biểu đồ diễn biến theo thời gian (mặc định: Tích lũy mượt, có nút chuyển sang Theo ngày)
     st.subheader("📈 Diễn biến Lượng Đánh giá & Tỷ lệ Phàn nàn theo Thời gian")
@@ -533,6 +639,19 @@ def _render_app_detail_tab() -> None:
                     yaxis="y2",
                 )
             )
+            if "is_anomaly" in tl_df.columns:
+                anom_df = tl_df[tl_df["is_anomaly"] == True]
+                if not anom_df.empty:
+                    fig_tl.add_trace(
+                        go.Scatter(
+                            x=anom_df["date"],
+                            y=anom_df["neg_rate"],
+                            name="🚨 Ngày bão tiêu cực (Anomaly)",
+                            mode="markers",
+                            marker=dict(color="#991b1b", size=10, symbol="diamond"),
+                            yaxis="y2",
+                        )
+                    )
             fig_tl.update_layout(
                 height=340,
                 margin=dict(l=10, r=10, t=20, b=10),
@@ -1049,6 +1168,23 @@ def _render_ops_and_ingest_tab() -> None:
                 )
             except Exception as exc:
                 st.error(f"Lỗi cắt gọn MongoDB: {exc}")
+
+    if st.button("🧠 Chạy Data Mining (K-Means + Anomaly + N-gram ~1-2 phút)", use_container_width=True):
+        with st.spinner("Đang chạy K-Means phân cụm 9.213 app, Anomaly Detection và trích xuất N-gram Khen/Chê..."):
+            try:
+                proc_dm = subprocess.run(
+                    [sys.executable, "-m", "src.processing.data_mining_job", "--all", "--ngram-source", "mongo"],
+                    cwd=str(ROOT_DIR),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                if proc_dm.returncode != 0:
+                    raise RuntimeError((proc_dm.stderr or proc_dm.stdout or "")[-1200:])
+                st.success("Hoàn tất cập nhật K-Means + Anomaly Detection + N-gram! Hãy F5 để xem số liệu mới.")
+            except Exception as exc:
+                st.error(f"Lỗi chạy Data Mining: {exc}")
 
     if hdfs_st["online"] and bronze_files:
         st_total_mb = round(sum(float(f.get("size_mb", 0.0)) for f in stream_bronze_files), 2)

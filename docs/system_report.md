@@ -1,29 +1,32 @@
-# BÁO CÁO HỆ THỐNG HIỆN TẠI — NHÓM 12 BIG DATA (IT4931)
+# BÁO CÁO HỆ THỐNG HIỆN TẠI & KẾT QUẢ THỰC NGHIỆM — NHÓM 12 BIG DATA (IT4931)
 
-**Hệ thống Tra cứu, Đánh giá Ứng dụng bằng NLP & Trực quan hóa Dữ liệu Lớn**  
-*Nhánh phát triển: `feature/hdfs-spark-app-system` • Cập nhật: 2026-12-09*
+**Hệ thống Tra cứu, Đánh giá Ứng dụng bằng NLP, Khai phá Dữ liệu & Trực quan hóa Dữ liệu Lớn**  
+*Nhánh phát triển: `feature/hdfs-spark-app-system` • Cập nhật: 2026-12-10*
 
 ---
 
 ## 1. Tổng quan & Quy mô Dữ liệu Thực tế
 
-Hệ thống thu thập, lưu trữ phân tán, phân tích cảm xúc tiếng Việt bằng học máy (NLP SVM 3 lớp + trích xuất 8 khía cạnh) và phục vụ tra cứu trực quan cho hàng nghìn ứng dụng di động & thương mại điện tử (Google Play, App Store, Tiki).
+Hệ thống thu thập, lưu trữ phân tán, phân tích cảm xúc tiếng Việt bằng học máy (**NLP SVM 3 lớp + trích xuất 8 khía cạnh**), khai phá dữ liệu (**K-Means App Personas + Anomaly Detection + N-gram Khen/Chê**) và phục vụ tra cứu trực quan qua **FastAPI REST Server + Streamlit + Frontend** trên cụm phân tán **4 tầng / 3 máy qua Tailscale Mesh VPN** với chi phí hạ tầng **\$0**.
 
 ### Quy mô đã xử lý và kiểm chứng thực tế trên cụm
 | Chỉ số | Quy mô hiện tại | Ghi chú |
 |---|---:|---|
-| **Tổng bình luận đã chạy NLP (HDFS Silver)** | **31,513,469** | `29,526,941` Google Play + `1,986,528` App Store |
+| **Tổng bình luận đã chạy NLP (HDFS Silver)** | **34,656,014** | Đã gom từ `30,575` file nhỏ xuống **`398` file Parquet** (`-98.7%`) |
 | **Tổng ứng dụng được chấm điểm (`entities`)** | **9,213** | `7,780` Google Play + `1,433` App Store |
-| **Chuỗi thời gian theo ngày (`daily_metrics`)** | **3,454,225** | Phục vụ biểu đồ xu hướng điểm sao & cảm xúc |
-| **Bình luận mẫu hiển thị (`reviews`)** | **894,929** | Đã tối ưu giới hạn `≤ 200` bình luận hữu ích/mới nhất mỗi App |
-| **Dung lượng MongoDB Serving (Đĩa + Index)** | **1,155.97 MB** | `845.94 MB` dữ liệu nén + `310.03 MB` index |
-| **Lịch sử vận hành (`pipeline_runs`)** | **84 đợt** | Ghi nhận đầy đủ cả luồng Batch ETL lẫn Streaming Micro-batch |
+| **Chuỗi thời gian theo ngày (`daily_metrics`)** | **3,454,225+** | Đã gắn cờ bất thường cho **`6,639` ngày bão tiêu cực** (`528` app) |
+| **Bình luận mẫu hiển thị (`reviews`)** | **~905,969** | Giới hạn tối ưu `≤ 200` bình luận hữu ích/mới nhất mỗi App |
+| **Dung lượng MongoDB Serving (Đĩa + Index)** | **~1.15 GB** | Đồng bộ tự động sang cả 3 node trong Replica Set `rs0` |
+| **Tổng dung lượng HDFS cụm 3 DataNode (`rep=2`)** | **22.04 GB** | `10.99 GB` Máy 1 + `8.09 GB` LapcuaSon + `2.96 GB` desktop-g0s67fh |
 
 ---
 
-## 2. Kiến trúc Tổng thể Hệ thống (Lambda / Medallion)
+## 2. Kiến trúc Phân tán 4 Tầng (Lambda + Medallion trên 3 Máy Tailscale)
 
-Hệ thống kết hợp **Batch Processing** (xử lý hàng triệu bình luận nạp theo lô Parquet) và **Near Real-Time Streaming** (tự động cập nhật bình luận mới qua Kafka → Spark Structured Streaming), đặt trên nền tảng lưu trữ phân tán **Hadoop HDFS 3.3.6 (3 tầng Bronze / Silver / Gold)** và tầng phục vụ tốc độ cao **MongoDB Local**.
+Toàn bộ 4 tầng cốt lõi đều đã được triển khai phân tán thực tế trên 3 máy tính sinh viên kết nối trực tiếp P2P qua **Tailscale Mesh VPN**:
+- **Máy 1 (Lead / Master — `100.84.230.46`):** HDFS NameNode + DataNode 1, Spark Master + Worker 1 (`4 cores / 4 GB`), MongoDB `rs0` Primary, Kafka KRaft Node 1, FastAPI + Streamlit.
+- **Máy 2 (`LapcuaSon` — `100.65.251.16`):** HDFS DataNode 2, Spark Worker 2 (`4 cores / 4 GB`), MongoDB `rs0` Secondary, Kafka KRaft Node 2 (Leader).
+- **Máy 3 (`desktop-g0s67fh` — `100.94.158.70`):** HDFS DataNode 3, Spark Worker 3 (`4 cores / 2 GB`), MongoDB `rs0` Secondary, Kafka KRaft Node 3.
 
 ```mermaid
 flowchart LR
@@ -34,26 +37,28 @@ flowchart LR
         EXT["File Parquet ngoài luồng<br/>(data/incoming)"]
     end
 
-    subgraph Ingest["2. Thu thập & Đẩy dữ liệu"]
+    subgraph Ingest["2. Tầng Thu thập (Kafka KRaft 3 Broker)"]
         PROD["Adaptive Periodic Producer<br/>(periodic_producer.py)"]
         UP["WebHDFS Uploader<br/>(hdfs_uploader.py)"]
-        KAFKA["Apache Kafka<br/>topic: raw_reviews"]
+        KAFKA["Apache Kafka 7.6.1 KRaft<br/>3 Brokers (RF=3, Lag=0)<br/>topic: raw_reviews"]
     end
 
-    subgraph Process["3. Xử lý Phân tán (PySpark 3.5.1 + NLP SVM)"]
-        BATCH["Spark Incremental Batch<br/>(spark_batch_job.py)<br/>+ .batch_running.lock"]
+    subgraph Process["3. Tầng Xử lý (Spark Standalone 1 Master + 3 Workers)"]
+        BATCH["Spark Incremental Batch<br/>(spark_batch_job.py)<br/>MongoDB Distributed Lock"]
         STREAM["Spark Structured Streaming<br/>(spark_streaming_job.py)<br/>trigger 30s + coalesce(1)"]
+        DM["Data Mining Job<br/>(data_mining_job.py)<br/>K-Means • Anomaly • N-gram"]
     end
 
-    subgraph Lake["4. Lưu trữ Phân tán HDFS 3.3.6 (Tailscale Cluster)"]
+    subgraph Lake["4. Tầng Lưu trữ (HDFS 3.3.6 — 3 DataNodes, rep=2)"]
         BRONZE["Bronze Zone<br/>/nhom12/bronze/reviews"]
-        SILVER["Silver Zone (NLP)<br/>/nhom12/silver/reviews<br/>partition: source_domain, year_month"]
+        SILVER["Silver Zone (NLP, 398 files)<br/>/nhom12/silver/reviews<br/>partition: source_domain, year_month"]
         GOLD["Gold Zone (Aggregated)<br/>/nhom12/gold/*"]
     end
 
-    subgraph Serving["5. Phục vụ & Trực quan hóa"]
-        MONGO["MongoDB 7.0 Local<br/>entities • daily_metrics<br/>reviews (<=200/app) • bronze_manifest"]
-        UI["Streamlit DevOps & Analytics UI<br/>(src/ui/app.py — 4 Tabs)"]
+    subgraph Serving["5. Tầng Phục vụ (MongoDB rs0 3 Nodes + API / UI)"]
+        MONGO["MongoDB 7.0 Replica Set (rs0)<br/>1 Primary + 2 Secondary<br/>entities • daily_metrics • reviews"]
+        API["FastAPI Server (:8000)<br/>Rate Limit • CORS • Security Headers<br/>(Cloudflare Tunnel -> Frontend Vercel)"]
+        UI["Streamlit Admin & Analytics UI<br/>(src/ui/app.py — 4 Tabs)"]
     end
 
     GP & AS & TK --> PROD --> KAFKA --> STREAM
@@ -64,6 +69,8 @@ flowchart LR
     GOLD --> MONGO
     SILVER --> MONGO
     STREAM --> MONGO
+    MONGO --> DM --> MONGO
+    MONGO --> API
     MONGO --> UI
     BRONZE -.-> UI
 ```
@@ -74,120 +81,160 @@ flowchart LR
 
 ```text
 Nhom12-Bigdata/
-├── start_project.ps1              # Khởi động toàn bộ hệ thống bằng 1 lệnh (Docker, HDFS, Producer, Streaming, UI)
-├── stop_project.ps1               # Tắt an toàn toàn bộ tiến trình, HDFS & Docker (không mất dữ liệu)
-├── docker-compose.yml             # MongoDB 7.0 Local, Zookeeper, Apache Kafka
-├── requirements.txt               # Thư viện Python chính (PySpark, Kafka, MongoDB, Streamlit, NLP)
-├── requirements-crawler.txt       # Thư viện bổ sung cho crawler
-├── .env.example                   # Mẫu cấu hình môi trường (HDFS, Spark, MongoDB, Adaptive Streaming)
-├── .streamlit/config.toml         # Hỗ trợ upload file Parquet lớn tới 4 GB trên UI
-├── config/
-│   └── settings.py                # Quản lý cấu hình & thuật toán Adaptive Velocity Streaming
-├── models/
-│   └── 3_Max_Single_F1_SVM.pkl    # Mô hình NLP SVM 3 lớp (Tích cực / Trung tính / Tiêu cực)
+├── start_project.ps1                  # Bật nhanh chế độ 1 máy (Docker, HDFS, Streaming, UI)
+├── stop_project.ps1                   # Tắt an toàn chế độ 1 máy
+├── docker-compose.yml                 # Docker đơn máy (MongoDB 7.0, Zookeeper, Kafka)
+├── docker-compose.cluster.yml         # Docker cụm 3 máy (MongoDB Replica Set rs0 + Kafka KRaft)
+├── docker-compose.cluster.node1.yml   # Override giữ nguyên volume MongoDB cũ trên Máy 1
+├── init_mongo.py                      # Khởi tạo 7 collections, ESR/Data Mining indexes & JSON Schema
+├── config/settings.py                 # Cấu hình tập trung HDFS, Spark, Kafka, MongoDB, Adaptive Streaming
+├── models/3_Max_Single_F1_SVM.pkl     # Mô hình NLP SVM 3 lớp tiếng Việt
+├── scripts/
+│   ├── start_spark_master.ps1         # Bật Spark Standalone Master (:7077, UI :8080)
+│   ├── start_spark_worker.ps1         # Bật Spark Standalone Worker (tự nhận IP Tailscale)
+│   ├── start_cluster_docker.ps1       # Bật MongoDB rs0 + Kafka KRaft theo NODE_ID từng máy
+│   └── init_mongo_rs.ps1              # Khởi tạo Replica Set rs0 lần đầu
 ├── src/
-│   ├── ingestion/
-│   │   ├── hdfs_uploader.py       # Đẩy/kiểm tra/chuẩn hóa Parquet lên HDFS qua WebHDFS REST API
-│   │   ├── platform_crawler.py    # Crawler đa luồng (ThreadPoolExecutor + SQLite staging)
-│   │   └── source_pages.py        # Adapter phân trang Google Play, App Store (RSS), Tiki
+│   ├── ingestion/                     # WebHDFS uploader & crawler đa nền tảng
 │   ├── processing/
-│   │   ├── spark_session.py       # Khởi tạo SparkSession (D:\spark-temp, local[4], Arrow, HDFS)
-│   │   ├── data_cleaner.py        # Chuẩn hóa 17 cột Unified, lọc trùng record_id, tạo year_month
-│   │   ├── nlp_pipeline.py        # Tiền xử lý tiếng Việt + SVM 3 lớp + trích xuất 8 khía cạnh
-│   │   ├── spark_batch_job.py     # Incremental Batch ETL, đọc Parquet lệch schema an toàn, Manifest, Lock
-│   │   └── spark_streaming_job.py # Structured Streaming Kafka -> NLP -> Dual-Sink HDFS & MongoDB
-│   ├── streaming/
-│   │   ├── kafka_producer.py      # Gửi JSON bình luận vào Kafka (chuẩn hóa IPv4 127.0.0.1:9092)
-│   │   └── periodic_producer.py   # Bộ lập lịch Adaptive Streaming theo Vận tốc + Độ mới + Backoff
-│   ├── serving/
-│   │   ├── mongo_client.py        # Upsert Gold/Silver, bronze_manifest, cắt gọn reviews (<=200/app)
-│   │   └── query_service.py       # Truy vấn tra cứu App, biểu đồ ngày, nhật ký pipeline cho Web UI
-│   └── ui/
-│       ├── app.py                 # Giao diện chính 4 Tab (DevOps/HDFS, Explorer, Hồ sơ App, NLP Lab)
-│       └── crawler_ui.py          # Giao diện điều khiển crawler đa luồng
+│   │   ├── spark_session.py           # SparkSession hỗ trợ local[4] & spark:// cluster, dfs.replication=2
+│   │   ├── data_cleaner.py            # Chuẩn hóa 17 cột Unified, lọc trùng record_id
+│   │   ├── nlp_pipeline.py            # Tiền xử lý tiếng Việt + SVM 3 lớp + 8 khía cạnh
+│   │   ├── spark_batch_job.py         # Incremental Batch, Distributed Lock, --compact & --compact-silver
+│   │   ├── spark_streaming_job.py     # Structured Streaming Kafka -> NLP -> Dual-Sink HDFS & MongoDB
+│   │   └── data_mining_job.py         # K-Means App Personas, Daily Anomaly Detection, N-gram Pros/Cons
+│   ├── streaming/                     # Kafka Producer & Adaptive Velocity Scheduler
+│   ├── serving/                       # MongoDB Client (upsert/trim/lock) & Query Service (Aggregation/Index)
+│   ├── api/server.py                  # FastAPI REST API (11 endpoints, Rate Limit, CORS, Security Headers)
+│   └── ui/app.py                      # Giao diện Streamlit 4 Tab (Explorer + K-Means, App Detail, DevOps, NLP Lab)
 ├── docs/
-│   ├── system_report.md           # Báo cáo hệ thống hiện tại (tài liệu này)
-│   ├── hadoop_commands.txt        # Sổ tay lệnh vận hành Hadoop HDFS & Tailscale
-│   └── crawlers.md                # Tài liệu hướng dẫn crawler
-└── tests/                         # Bộ kiểm thử tự động (HDFS/Spark, NLP, MongoDB, Crawler)
+│   ├── system_report.md               # Báo cáo hệ thống, Data Mining & Kết quả thực nghiệm (tài liệu này)
+│   ├── cluster_operations_guide.md    # Sổ tay bật/tắt cụm 3 máy, chế độ 1 máy & bảo trì định kỳ
+│   ├── frontend_guide.md              # Tài liệu tích hợp API & triển khai Frontend (Vercel / Cloudflare)
+│   └── demo_commands.md               # Sổ tay câu lệnh copy-paste cho buổi demo & bảo vệ
+└── tests/                             # Bộ kiểm thử tự động (24/24 PASS)
 ```
 
 ---
 
-## 4. Kiến trúc Lưu trữ Phân tán HDFS Multi-Node (Tailscale)
+## 4. Kiến trúc Lưu trữ, Xử lý, NLP & Streaming
 
-### 4.1. Cấu hình cụm phân tán
-- **Nền tảng:** Apache Hadoop `3.3.6` + Eclipse Temurin JDK 8 (`64-bit`), chạy trên Windows kèm `winutils.exe` & `hadoop.dll`.
-- **Mạng kết nối đa máy:** **Tailscale Mesh VPN** — cho phép các máy thành viên ở nhiều mạng/địa điểm khác nhau kết nối trực tiếp bằng IP cố định (`100.x.x.x`) mà không cần mở port router.
-  - **Máy 1 (`100.84.230.46`):** NameNode (quản lý metadata, cổng RPC `9000`, Web UI `9870`) + DataNode 1 (cổng `9866`).
-  - **Máy 2, Máy 3:** Chạy `hdfs datanode`, tự động kết nối vào NameNode qua Tailscale để lưu bản sao phân tán.
-- **Chính sách nhân bản (`dfs.replication = 2`):**
-  - Theo quy tắc **Local-first Block Placement** của HDFS, khi nạp/xử lý từ Máy 1, bản sao số 1 luôn nằm ở Máy 1 (giúp Máy 1 luôn tự chạy độc lập được kể cả khi Máy 2/3 tắt), bản sao số 2 tự động nhân bản theo pipeline TCP sang Máy 2/3 qua Tailscale.
-  - Khi máy thành viên tắt rồi bật lại sau đó, NameNode tự phát hiện **Under-Replicated Blocks** và ra lệnh đồng bộ bổ sung tự động mà không cần upload lại.
+### 4.1. Lưu trữ Phân tán HDFS 3.3.6 (`3 DataNodes`, `dfs.replication = 2`)
+- **3 tầng Medallion (`/nhom12`):**
+  - `bronze/reviews/`: Dữ liệu thô Parquet + file micro-batch Streaming (`--compact` gộp `part-*`).
+  - `silver/reviews/`: Dữ liệu đã làm sạch, khử trùng `record_id`, gắn nhãn NLP & 8 khía cạnh, phân vùng `(source_domain, year_month)` — đã tối ưu Compaction bằng **Atomic Swap** (`--compact-silver`) giảm từ **`30,575` → `398` file**.
+  - `gold/`: 3 bảng tổng hợp `app_scorecards`, `app_aspect_metrics`, `daily_metrics`.
+- **Tối ưu nhân bản NameNode:** Cấu hình `dfs.namenode.replication.max-streams = 40`, `hard-limit = 60`, `work.multiplier.per.iteration = 20`, `interval = 1s` trong `hdfs-site.xml` và khóa `spark.hadoop.dfs.replication = 2` trong `spark_session.py`.
 
-### 4.2. Tổ chức 3 tầng Medallion trên HDFS (`/nhom12`)
-| Tầng | Đường dẫn HDFS | Vai trò |
-|---|---|---|
-| **Bronze (Raw)** | `/nhom12/bronze/reviews/` | Lưu nguyên bản các file Parquet nạp vào + phần nối tiếp từ Streaming (`coalesce(1)`). Cho phép chạy lại toàn bộ NLP nếu đổi model AI. |
-| **Silver (Clean + NLP)** | `/nhom12/silver/reviews/` | Dữ liệu đã làm sạch, khử trùng `record_id`, gắn nhãn cảm xúc + 8 khía cạnh, phân vùng theo `source_domain` và `year_month`. |
-| **Gold (Aggregated)** | `/nhom12/gold/` | 3 bảng tổng hợp: `app_scorecards`, `app_aspect_metrics`, `daily_metrics`. |
-| **Checkpoints** | `/nhom12/checkpoints/spark_streaming` | Lưu trạng thái Kafka offset của Spark Structured Streaming để tắt/bật lại không bị đọc trùng hoặc mất tin. |
+### 4.2. Xử lý Phân tán & NLP (`spark_batch_job.py` + `spark_streaming_job.py`)
+- **Incremental Batch:** Đọc Parquet đa nguồn an toàn (`_read_bronze_safely`), lọc trùng `LEFT ANTI JOIN` theo `record_id`, phân tán NLP SVM 3 lớp + 8 khía cạnh qua `mapInPandas` + Apache Arrow, ghi Silver với `.sortWithinPartitions("source_domain", "year_month")` để chống tràn RAM JVM, đồng bộ `daily_metrics` qua `.toLocalIterator()` (chia lô `5,000` dòng).
+- **Chống xung đột ghi đa máy:** Sử dụng **MongoDB Distributed Lock (`db.system_locks`, TTL 2 giờ)** kết hợp fallback `.batch_running.lock` để Batch và Streaming không bao giờ xóa nhầm `_temporary/` của nhau.
+- **Adaptive Velocity Streaming:** Tự điều chỉnh chu kỳ quét Kafka (`10 phút → 7 ngày`) theo vận tốc bình luận, độ mới và backoff `1.5x`, giới hạn `maxOffsetsPerTrigger = 5,000`.
 
----
-
-## 5. Luồng Xử lý Dữ liệu, NLP & Streaming
-
-### 5.1. Pipeline Batch / Incremental ETL (`spark_batch_job.py`)
-1. **Đọc đa nguồn an toàn (`_read_bronze_safely`):** Đọc từng file Parquet riêng lẻ và ép kiểu thống nhất (`language` → `string`, `helpful_votes` → `bigint`, `rating` → `double`) trước khi `unionByName`, loại bỏ hoàn toàn lỗi lệch schema giữa App Store và Google Play.
-2. **Xử lý tăng dần (Incremental):** Dùng `LEFT ANTI JOIN` theo `record_id` giữa Bronze và Silver — chỉ chạy NLP trên các bình luận mới.
-3. **NLP tiếng Việt phân tán (`mapInPandas` + Apache Arrow):**
-   - Tiền xử lý Teencode, chuẩn hóa dấu, lọc spam/rác/gõ phím vô nghĩa.
-   - Phân loại cảm xúc **3 lớp** (`Positive`, `Neutral`, `Negative`) bằng mô hình SVM (`3_Max_Single_F1_SVM.pkl`) và tính điểm tin cậy tổng hợp **Trust Score (0–100)** cùng độ lệch Sao–Lời (`rating_sentiment_gap`).
-   - Trích xuất **8 khía cạnh**: *Hiệu năng/Lag, Giao diện/UX, Tính năng, Thanh toán/Giá, Hỗ trợ KH, Cập nhật/Lỗi, Bảo mật/Tài khoản, Quảng cáo*.
-4. **Tối ưu bộ nhớ & chống xung đột:**
-   - Chuyển đĩa tạm Spark sang `D:\spark-temp` (tránh đầy ổ `C:`), giới hạn `local[4]`, `maxPartitionBytes = 64 MB`, và gọi `.sortWithinPartitions("source_domain", "year_month")` trước khi ghi Silver (giảm >20x RAM lúc ghi).
-   - Tạo khóa `.batch_running.lock` trong suốt thời gian ghi Silver/Gold để Streaming tự tạm chờ, chống lỗi xóa nhầm `_temporary/`.
-   - Tự ghi nhận file đã xử lý vào `bronze_manifest` và hỗ trợ cờ `--all-unprocessed` để chạy lần lượt từng file chưa NLP.
-
-### 5.2. Luồng Adaptive Velocity Streaming (`periodic_producer.py` → Kafka → `spark_streaming_job.py`)
-- **Tự động điều chỉnh chu kỳ quét theo từng App:** Tính dựa trên vận tốc bình luận thực tế (`reviews_per_day`), độ mới (`days_since_last_review`) và backoff khi quét rỗng (`1.5x`), trong biên `10 phút → 7 ngày`, giới hạn quota `15` app/nền tảng/lượt để tránh bị chặn API.
-- **Dual-Sink Micro-batch (30 giây/lượt):** Chạy NLP trên các bình luận mới → ghi `coalesce(1)` vào HDFS Bronze & Silver → tính lại Gold riêng cho các App có biến động → cập nhật tức thì sang MongoDB Serving.
+### 4.3. Tầng Phục vụ MongoDB Replica Set (`rs0`) & FastAPI / Streamlit
+- **MongoDB 7.0 Replica Set (`rs0`):** 3 node (`1 Primary + 2 Secondary`, `votes=1` cả 3 máy, Quorum `2/3`, xác thực nội bộ bằng `mongo-keyfile`), Compound Index `daily_metrics_by_entity_date (entity_key ASC, date DESC)`, `entities_search_text` không dấu tiếng Việt, `entities_by_persona_cluster`, `entities_by_anomaly_days`.
+- **FastAPI REST Server (`src/api/server.py`):** 11 endpoint phục vụ Frontend tách biệt (`/api/health`, `/api/overview`, `/api/highlights`, `/api/apps`, `/api/apps/{id}`, `/api/apps/{id}/timeline` có chuỗi tích lũy `cum_*` & cờ `is_anomaly`, `/api/apps/{id}/reviews`, `/api/compare`, `/api/insights/clusters`, `/api/insights/anomalies`, `POST /api/nlp/analyze`), tích hợp Sliding-Window Rate Limit (`100/phút` chung, `20/phút` NLP), CORS cấu hình qua `.env`, Security Headers và `maxTimeMS=5000`.
 
 ---
 
-## 6. Tầng Phục vụ MongoDB & Giao diện Streamlit
+## 5. Phân hệ Khai phá Dữ liệu (Data Mining — K-Means, Anomaly Detection & N-gram)
 
-### 6.1. Thiết kế MongoDB Serving (`sentiment`)
-- `entities` (`9,213` docs): Hồ sơ tổng hợp từng App (điểm sao, Trust Score, phân bố 3 cảm xúc, 8 khía cạnh, lịch Adaptive Streaming).
-- `daily_metrics` (`3,454,225` docs): Thống kê theo ngày phục vụ vẽ biểu đồ lịch sử tức thì.
-- `reviews` (`894,929` docs): Bình luận mẫu có chữ để người dùng đọc trên UI, giới hạn mặc định **`SERVING_REVIEWS_PER_APP=200`** (ưu tiên `helpful_votes` cao nhất & mới nhất) kèm hàm `trim_serving_reviews_per_app()` và nút cắt gọn trực tiếp trên giao diện.
-- `bronze_manifest` & `pipeline_runs`: Theo dõi trạng thái NLP của từng file Bronze và nhật ký mọi đợt chạy.
+Phân hệ `src/processing/data_mining_job.py` bổ sung 3 thuật toán khai phá dữ liệu trực tiếp trên kho `9,213` ứng dụng & `3.45M` chuỗi thời gian **mà không cần chạy lại NLP SVM hay ghi đè toàn bộ `daily_metrics`**.
 
-### 6.2. Giao diện Web (`src/ui/app.py` — 4 phân hệ)
-1. **⚡ Hạ tầng & Vận hành (DevOps):** Theo dõi trạng thái HDFS/Kafka/MongoDB, so sánh dung lượng 3 tầng, luồng Streaming trực tiếp (giờ VN UTC+7), bảng lịch Adaptive, nạp file Parquet (kéo-thả tới 4 GB hoặc Browse Windows), bảng trạng thái file Bronze (`✅ Đã chạy NLP` / `⏳ Chưa chạy NLP`), và chạy PySpark Batch qua **`subprocess` độc lập**.
-2. **🔍 Khám phá & Xếp hạng App:** Tìm kiếm, lọc theo nền tảng/thể loại, bản đồ tương quan Điểm sao vs. % Tích cực NLP.
-3. **📊 Hồ sơ Đánh giá Chuyên sâu 1 App:** Scorecard tổng hợp, biểu đồ Radar/Bar 8 khía cạnh, biểu đồ xu hướng theo ngày và trình duyệt bình luận lọc theo cảm xúc/khía cạnh.
-4. **🧪 Phòng Thử Nghiệm NLP:** Nhập bất kỳ câu tiếng Việt nào để kiểm chứng trực tiếp tiền xử lý, nhãn SVM và bóc tách khía cạnh.
+### 5.1. Hướng dẫn vận hành & thời gian thực thi
+```powershell
+# Bước 1: Đảm bảo các index MongoDB mới đã được tạo (~5-20 giây)
+.\.venv\Scripts\python.exe init_mongo.py
+
+# Bước 2: Chạy trọn bộ Backfill search_text + K-Means + Anomaly Detection + N-gram:
+# Cách 1 — Siêu nhanh qua MongoDB (~1-2 phút, khuyên dùng):
+.\.venv\Scripts\python.exe -m src.processing.data_mining_job --all --ngram-source mongo
+
+# Cách 2 — N-gram lọc 12 tháng gần nhất trên HDFS Silver (~2-4 phút):
+.\.venv\Scripts\python.exe -m src.processing.data_mining_job --all --ngram-source hdfs --ngram-months 12
+
+# Cách 3 — N-gram quét FULL toàn bộ HDFS Silver (~4-9 phút):
+.\.venv\Scripts\python.exe -m src.processing.data_mining_job --all --ngram-source hdfs --ngram-months 0
+```
+*(Hỗ trợ chạy lẻ từng tác vụ: `--backfill-search-text`, `--kmeans`, `--anomaly`, `--ngrams`, và chạy 1 chạm ngay trên Tab Quản trị của Streamlit).*
+
+### 5.2. Kết quả thực đo trên `9,213` ứng dụng (Tổng thời gian: `96.64 giây`)
+
+| Thành phần Data Mining | Quy mô xử lý | Kết quả thu được | Thời gian thực đo |
+|---|---|---|---:|
+| **Backfill `search_text`** | `9,213` entities | Chuẩn hóa tìm kiếm tiếng Việt không dấu | `0.48s` |
+| **K-Means App Personas** | `4,682` app đủ điều kiện (`valid_reviews >= 50`) | Phân thành **5 cụm chân dung** (+ 1 nhóm chưa đủ dữ liệu `4,531` app) | `1.79s` |
+| **Daily Anomaly Detection** | `4,286` app (`daily_metrics`) | Phát hiện **`528` app** có bão tiêu cực (**`6,639` ngày bất thường**) | `68.78s` |
+| **N-gram Khen / Chê** | `8,863` app (`reviews` MongoDB) | Trích xuất cụm từ khen/chê nổi bật cho **`4,489` app** | `23.72s` |
+| **TỔNG CỘNG** | **`9,213` entities enriched** | **Tích hợp đầy đủ lên API & Streamlit UI** | **`96.64s`** |
+
+#### Bảng phân bổ 5 cụm K-Means App Personas (Bayesian smoothing + `log1p` + RobustScaler)
+| Cụm K-Means (`cluster_code`) | Nhãn hiển thị | Số App | Sao TB | Trust Score | % Khen | % Chê | Độ lệch Sao–Lời |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `popular_mainstream` | Ứng dụng phổ biến quy mô lớn | **1,758** | `4.47★` | `87.1` | `85.3%` | `10.6%` | `-0.9` |
+| `trusted_stable` | Ứng dụng uy tín & ổn định | **1,049** | `4.10★` | `79.3` | `79.8%` | `15.0%` | `-5.7` |
+| `moderate_mixed` | Trải nghiệm trung bình | **761** | `3.29★` | `60.3` | `56.9%` | `35.9%` | `-3.1` |
+| `rating_text_mismatch` | Lệch Sao–Lời / Cần kiểm chứng | **682** | `3.97★` | `70.2` | `65.6%` | `26.6%` | `+5.7` |
+| `high_complaint_risk` | Cảnh báo nhiều phàn nàn | **432** | `2.19★` | `35.2` | `31.5%` | `59.9%` | `-5.5` |
+| `insufficient_data` | Chưa đủ dữ liệu (`< 50` BL có chữ) | *4,531* | — | — | — | — | — |
 
 ---
 
-## 7. Vận hành & Kiểm thử
+## 6. Kết quả Kiểm thử & Đo đạc Định lượng (Chương 4 — Benchmarks)
 
-- **Khởi động toàn bộ hệ thống (1 lệnh):** `.\start_project.ps1`
-- **Tắt an toàn toàn bộ hệ thống (1 lệnh):** `.\stop_project.ps1`
-- **Chạy NLP riêng 1 file hoặc lần lượt các file chưa xử lý:**
-  ```powershell
-  # Chạy lần lượt tất cả file chưa NLP trên HDFS Bronze
-  .\.venv\Scripts\python.exe -m src.processing.spark_batch_job --all-unprocessed --max-serving-reviews-per-app 200
-  ```
-- **Kiểm thử tự động:** `tests/test_hdfs_spark_system.py` (**4/4 PASS**), `tests/test_nlp_pipeline.py` (**25/25 PASS**), `tests/test_mongo.py`, `tests/test_platform_crawler.py`.
+Tất cả các phép đo dưới đây được thực hiện trực tiếp trên cụm phân tán **3 máy Tailscale đang vận hành thật** ngày `10/12/2026`.
+
+### 6.1. Kiểm thử Tự động (Unit & Integration Tests)
+| Bộ kiểm thử | Số test case | Kết quả | Phạm vi kiểm chứng |
+|---|---:| :---: |---|
+| `tests/test_mongo.py` | 6 | **6/6 PASS** | Schema validation, dedup entity, upsert review/daily_metrics, rejected_records |
+| `tests/test_hdfs_spark_system.py` | 4 | **4/4 PASS** | End-to-end Spark Batch & Incremental NLP, chuẩn hóa Parquet, Adaptive Streaming |
+| `tests/test_data_mining.py` | 3 | **3/3 PASS** | K-Means lệch quy mô 0→800k, Anomaly Detection Z-score, N-gram pros/cons |
+| `tests/test_nlp_pipeline.py` | 11 | **11/11 PASS** | Tiền xử lý Teencode, lọc spam/rác, phân loại SVM 3 lớp đa ngành |
+| **Tổng cộng** | **24** | **24/24 PASS** | **100% đạt yêu cầu** |
+
+### 6.2. Kiểm chứng Trạng thái Phân tán 4 Tầng (Live Cluster Health)
+| Tầng | Số Node Online | Trạng thái kiểm chứng thực tế |
+|---| :---: |---|
+| **HDFS 3.3.6** | **3 / 3 DataNode** | `Under replicated blocks: 0` • Phân bổ block khớp tuyệt đối: Máy 1 `1,300` blocks (`10.99 GB`), LapcuaSon `635` blocks (`8.09 GB`), desktop-g0s67fh `665` blocks (`2.96 GB`) (`635 + 665 = 1,300`) |
+| **Spark Standalone 3.5.1** | **3 / 3 Worker** | `12 Cores`, `10 GB RAM` (`ALIVE` trên `spark://100.84.230.46:7077`) |
+| **MongoDB 7.0 (`rs0`)** | **3 / 3 Voting Node** | `1 PRIMARY` (`100.84.230.46`) + `2 SECONDARY` (`100.65.251.16`, `100.94.158.70`), `health: 1`, đồng bộ hoàn tất 100% |
+| **Kafka 7.6.1 KRaft** | **3 / 3 Broker** | `Node 2 = Leader`, `Node 1 & 3 = Follower`, cùng `LogEndOffset: 6290`, **`Lag = 0`** trên cả 3 broker; ghi thử `200` bản ghi với `RF=3, acks=all` không mất gói |
+
+### 6.3. Tối ưu Small Files Problem trên HDFS Silver (`--compact-silver`)
+| Chỉ số | Trước Compaction | Sau Compaction (Atomic Swap) | Mức cải thiện |
+|---|---:|---:|---:|
+| **Số file Parquet trong `/nhom12/silver/reviews`** | `30,575` files | **`398` files** | **Giảm `98.7%`** |
+| **Số block trên DataNode Máy 1** | `31,352` blocks | **`1,300` blocks** | **Giảm `95.9%`** |
+| **Toàn vẹn số bản ghi (`count`)** | `34,656,014` dòng | **`34,656,014` dòng** | **Khớp 100% (0 mất mát)** |
+
+### 6.4. Thử nghiệm Mở rộng Ngang Spark (Horizontal Scaling) & Khử Trùng lặp
+Quét và tổng hợp (`groupBy("source_domain", "sentiment_label")`) trên **toàn bộ `34,656,014` bản ghi HDFS Silver** qua cụm Spark Standalone Tailscale:
+
+| Cấu hình cụm Spark | Tổng số dòng quét | Thời gian thực thi | Thông lượng xử lý | Hệ số tăng tốc |
+|---|---:|---:|---:|---:|
+| **1 Worker (`4 cores`)** | `34,656,014` | `24.46 giây` | `1,416,844 dòng/giây` | `1.00×` |
+| **3 Workers (`12 cores`)** | `34,656,014` | **`16.39 giây`** | **`2,114,461 dòng/giây`** | **`1.49×`** |
+
+* **Kiểm chứng toàn vẹn khử trùng lặp (Deduplication Integrity):** Đưa `1,000` bản ghi (cố tình chèn `50` bản ghi trùng `record_id`) qua `dropDuplicates(["record_id"])` trên cụm Spark 3 Worker → kết quả đầu ra chính xác **`950` bản ghi duy nhất (`PASS`)**.
+
+### 6.5. Đo độ trễ Truy vấn Tầng Phục vụ MongoDB Replica Set (`rs0` — trung bình 5 lần chạy)
+| Truy vấn / API Endpoint | Quy mô tập dữ liệu truy vấn | Độ trễ trung bình | Kỹ thuật tối ưu áp dụng |
+|---|---|---:|---|
+| `get_recent_anomaly_alerts(30)` | `9,213` entities | **`8.23 ms`** | Index `entities_by_anomaly_days` |
+| `get_app_daily_timeline()` (365 ngày) | **`3,454,225` docs** `daily_metrics` | **`10.15 ms`** | Compound Index `(entity_key ASC, date DESC)` |
+| `search_apps("lien quan")` (không dấu) | `9,213` entities | **`44.01 ms`** | Trường chuẩn hóa `search_text` + Index |
+| `get_persona_cluster_summary()` | `9,213` entities | **`57.51 ms`** | Index `entities_by_persona_cluster` |
+| `get_system_overview()` | `9,213` entities | **`58.85 ms`** | MongoDB `$group` Aggregation |
 
 ---
 
-## 8. Đánh giá & Hướng Phát triển Tiếp theo
+## 7. Đánh giá & Hướng Phát triển Tiếp theo
 
-- **Ưu điểm đạt được:** Xử lý thành công **>31.5 triệu bình luận / 9,213 app** trên phần cứng laptop + cụm HDFS Tailscale; kiến trúc đầy đủ Batch + Streaming + Medallion 3 tầng + NLP tiếng Việt; vận hành gọn bằng 1 lệnh và đã giải quyết triệt để các lỗi tràn đĩa `C:`, OOM 16 luồng, xung đột `_temporary/`, lệch schema Parquet và chết Py4J trên Streamlit.
+- **Thành tựu nổi bật:**
+  1. Xử lý và lưu trữ thành công **34,65 triệu bình luận / 9,213 ứng dụng** với NLP SVM tiếng Việt + 8 khía cạnh + 3 thuật toán Data Mining trên cụm **phân tán đủ cả 4 tầng (HDFS + Spark + MongoDB `rs0` + Kafka KRaft)** bằng 3 laptop sinh viên qua Tailscale (chi phí **\$0**).
+  2. Giải quyết triệt để các bài toán Big Data thực tế: **Small Files Problem** (`30,575 → 398` files), tràn đĩa `C:`, OOM Parquet writers, xung đột `_temporary/` (Distributed Lock), COLLSCAN 3,45M docs (`→ 10.15 ms`), và bảo mật REST API (Rate Limit, CORS, Security Headers).
 - **Hướng mở rộng tương lai:**
-  1. Bổ sung job **Compaction** định kỳ gộp các file `part-*` nhỏ của Streaming trên HDFS Bronze/Silver.
-  2. Tách giao diện người dùng cuối (End-User Web App bằng FastAPI + React/Next.js) riêng khỏi bảng điều khiển DevOps.
-  3. Nâng cấp mô hình NLP từ SVM sang PhoBERT / Transformer trên GPU khi mở rộng cụm tính toán.
+  1. Nâng cấp **HDFS NameNode & Spark Master** từ Single-Master sang chế độ High Availability (HA Active/Standby) khi triển khai trên cụm server sản xuất.
+  2. Thay Parquet thuần bằng **Delta Lake / Apache Iceberg** để hỗ trợ giao dịch ACID và `MERGE INTO` tự động.
+  3. Nâng cấp mô hình phân loại cảm xúc từ SVM sang **PhoBERT / Transformer** trên cụm GPU.

@@ -707,6 +707,8 @@ def compact_bronze_streaming_files(
     cfg = settings or load_settings()
     eff_bronze = bronze_uri or cfg.hdfs_bronze_uri
     use_hdfs = eff_bronze.startswith("hdfs://")
+    run_id = f"compact_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:6]}"
+    acquire_batch_lock(run_id, use_mongo=True)
     spark_sess = create_spark_session("Nhom12-Bronze-Compaction", settings=cfg, use_hdfs_default_fs=use_hdfs)
     try:
         jvm = spark_sess._jvm
@@ -753,6 +755,7 @@ def compact_bronze_streaming_files(
             "output_file": dest_path.toString() if moved else None,
         }
     finally:
+        release_batch_lock(use_mongo=True)
         try:
             spark_sess.stop()
         except Exception:

@@ -213,6 +213,11 @@ def init_database(db):
     db.entities.create_index([("scorecard.total_reviews", DESCENDING)], name="entities_by_total_reviews")
     db.entities.create_index([("scorecard.trust_score", DESCENDING)], name="entities_by_trust_score")
     db.entities.create_index([("search_text", ASCENDING)], name="entities_search_text")
+    db.entities.create_index([("data_mining.persona.cluster_code", ASCENDING)], name="entities_by_persona_cluster")
+    db.entities.create_index(
+        [("data_mining.anomaly_summary.anomaly_days_count", DESCENDING)],
+        name="entities_by_anomaly_days",
+    )
 
     # Xóa index cũ trỏ sai trường, nếu đã được tạo trước đó.
     if "raw_processing_queue" in db.raw_reviews.index_information():

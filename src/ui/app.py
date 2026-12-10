@@ -172,8 +172,8 @@ def _render_Explorer_tab() -> None:
     f1, f2, f3, f4 = st.columns([2.4, 1.2, 1.3, 1.5])
     with f1:
         q = st.text_input(
-            "🔎 Tìm kiếm theo tên App, Package ID hoặc Nhà phát triển",
-            placeholder="VD: Free Fire, ELSA, VLC, Firefox, Supercell...",
+            "🔎 Tìm kiếm theo tên App, Package ID hoặc Nhà phát triển (hỗ trợ không dấu)",
+            placeholder="VD: lien quan, shopee, zalo, ngan hang, Free Fire...",
         )
     with f2:
         plat_opts = ["all", *overview["platforms"]]
@@ -214,6 +214,22 @@ def _render_Explorer_tab() -> None:
     if not apps:
         st.warning("Không tìm thấy ứng dụng nào khớp bộ lọc.")
         return
+
+    # Thanh đề xuất nhanh ngay dưới ô tìm kiếm khi người dùng gõ >= 2 ký tự
+    if len((q or "").strip()) >= 2:
+        top_suggestions = apps[:5]
+        st.caption(f"💡 Đề xuất nhanh cho **`{q.strip()}`** ({len(apps)} kết quả khớp — chọn nhanh 1 App):")
+        sug_cols = st.columns(len(top_suggestions))
+        for idx, sug in enumerate(top_suggestions):
+            s_sc = sug.get("scorecard", {})
+            s_name = sug.get("item_name") or sug["item_id"]
+            s_plat = "App Store" if sug.get("source_domain") == "app_store" else sug.get("source_domain", "GP")
+            with sug_cols[idx]:
+                with st.container(border=True):
+                    st.markdown(f"**{s_name[:28]}**  \n`{s_plat}` • ⭐ {float(s_sc.get('avg_rating', 0)):.2f} • 🏆 {float(s_sc.get('trust_score', 0)):.1f}")
+                    if st.button("Xem chi tiết", key=f"sug_pick_{sug['_id']}", use_container_width=True):
+                        st.session_state["selected_entity_key"] = sug["_id"]
+                        st.toast(f"Đã chọn {s_name}! Bấm sang Tab '📊 Hồ sơ Đánh giá 1 App' để xem chi tiết.")
 
     rows = []
     for a in apps:

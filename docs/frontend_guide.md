@@ -178,6 +178,22 @@ export async function analyzeReview(text, rating = 5) {
   });
   return res.json();
 }
+
+// 4. Autocomplete / Đề xuất nhanh khi gõ ô tìm kiếm (debounce 300ms, gọi thẳng /api/apps)
+export async function suggestApps(keyword, limit = 5) {
+  const q = (keyword || "").trim();
+  if (q.length < 2) return [];
+  const params = new URLSearchParams({
+    q,
+    page: 1,
+    page_size: limit,
+    sort_by: "total_reviews",
+  });
+  const res = await fetch(`${API_BASE}/api/apps?${params}`);
+  if (!res.ok) return [];
+  const data = await res.json();
+  return data.items || [];
+}
 ```
 
 ---

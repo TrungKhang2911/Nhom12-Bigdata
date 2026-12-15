@@ -1,7 +1,7 @@
 # HƯỚNG DẪN XÂY DỰNG FRONTEND NGƯỜI DÙNG CUỐI (END-USER)
 
 Tài liệu này dành cho thành viên phát triển **Giao diện Người dùng Cuối (Frontend)** kết nối vào **Backend API Server** của Nhóm 12 Big Data.  
-Bạn **không cần cài Hadoop, Spark, Kafka hay MongoDB** — chỉ cần dựng Frontend (React, Next.js, Vue, hoặc HTML/CSS/JS) và gọi REST API lấy dữ liệu thật (**9,213 ứng dụng** & **31.5+ triệu bình luận đã chạy NLP**).
+Bạn **không cần cài Hadoop, Spark, Kafka hay MongoDB** — chỉ cần dựng Frontend (React, Next.js, Vue, hoặc HTML/CSS/JS) và gọi REST API lấy dữ liệu thật (**11,142 ứng dụng/sản phẩm** & **35.3+ triệu bình luận đã chạy NLP + Data Mining**).
 
 ---
 
@@ -59,6 +59,7 @@ Chỉ cần đảm bảo MongoDB đang chạy (`docker compose up -d mongodb`) v
     - `q`: từ khóa tìm theo tên app, package ID, nhà phát triển, thể loại (VD: `lien quan`, `shopee`, `facebook`).
     - `source_domain`: `all` | `google_play` | `app_store` | `tiki`.
     - `category`: `all` hoặc tên thể loại từ `/api/overview`.
+    - `cluster_code`: `all` hoặc mã cụm K-Means từ `/api/insights/clusters` (VD: `popular_mainstream`, `trusted_stable`, `moderate_mixed`, `rating_text_mismatch`, `high_complaint_risk`).
     - `min_reviews`: số bình luận tối thiểu (VD: `100`).
     - `sort_by`: `total_reviews` | `trust_score` | `pos_pct` | `neg_pct` | `avg_rating` | `gap`.
     - `page` (mặc định `1`), `page_size` (mặc định `20`, tối đa `100`).
@@ -97,13 +98,15 @@ Chỉ cần đảm bảo MongoDB đang chạy (`docker compose up -d mongodb`) v
 
 ### 2.4. Hồ sơ Chi tiết 1 Ứng dụng
 - **`GET /api/apps/{entity_key}`**
-  - Trả về đầy đủ `scorecard`, `verdict`, `aspects` (8 khía cạnh), và 2 mảng tóm tắt tự động:
-    - `pros`: tối đa 4 điểm mạnh nổi bật nhất.
-    - `cons`: tối đa 4 điểm yếu bị phàn nàn nhiều nhất.
+  - Trả về đầy đủ `scorecard`, `verdict`, `persona` (chân dung K-Means), `anomaly_summary` (số ngày bão tiêu cực & `max_zscore`), `aspects` (8 khía cạnh), và 4 mảng tóm tắt tự động:
+    - `pros`: tối đa 4 điểm mạnh nổi bật nhất (theo khía cạnh).
+    - `cons`: tối đa 4 điểm yếu bị phàn nàn nhiều nhất (theo khía cạnh).
+    - `top_pos_phrases`: Top cụm từ người dùng hay khen (N-gram Data Mining, gồm `phrase`, `count`).
+    - `top_neg_phrases`: Top cụm từ người dùng hay phàn nàn (N-gram Data Mining, gồm `phrase`, `count`).
 
 ### 2.5. Biểu đồ Xu hướng Tích lũy & theo Ngày
 - **`GET /api/apps/{entity_key}/timeline?limit_days=365`**
-  - Trả về mảng `items` gồm cả chỉ số theo ngày (`date`, `review_count`, `avg_rating`, `pos_count`, `neu_count`, `neg_count`) **và bộ chỉ số tích lũy mượt (`cum_review_count`, `cum_pos_count`, `cum_neu_count`, `cum_neg_count`, `cum_pos_pct`, `cum_neg_pct`, `cum_avg_rating`)** để vẽ biểu đồ Stacked Area / Line tích lũy cực mượt (khuyên dùng mặc định thay cho biểu đồ từng ngày dễ bị răng cưa).
+  - Trả về mảng `items` gồm cả chỉ số theo ngày (`date`, `review_count`, `avg_rating`, `pos_count`, `neu_count`, `neg_count`, `is_anomaly`, `anomaly_zscore`) **và bộ chỉ số tích lũy mượt (`cum_review_count`, `cum_pos_count`, `cum_neu_count`, `cum_neg_count`, `cum_pos_pct`, `cum_neg_pct`, `cum_avg_rating`)** để vẽ biểu đồ Stacked Area / Line tích lũy cực mượt (và gắn chấm đỏ cảnh báo cho các ngày có `is_anomaly: true`).
 
 ### 2.6. Danh sách Bình luận Chi tiết (có lọc Cảm xúc & Khía cạnh)
 - **`GET /api/apps/{entity_key}/reviews`**
@@ -129,22 +132,67 @@ Chỉ cần đảm bảo MongoDB đang chạy (`docker compose up -d mongodb`) v
     ```
   - Response trả về `quality_status`, `cleaned_text`, `sentiment_label`, `sentiment_score` và danh sách `aspects` bóc tách được.
 
+### 2.9. Khai phá Dữ liệu — Data Mining Insights (K-Means & Anomaly Detection)
+- **`GET /api/insights/clusters`** *(cache 60s)* — Thống kê các cụm chân dung ứng dụng từ thuật toán **K-Means Clustering**:
+  ```json
+  {
+    "count": 6,
+    "clusters": [
+      {
+        "cluster_id": 0,
+        "cluster_code": "trusted_stable",
+        "cluster_label": "Ứng dụng uy tín & ổn định",
+        "app_count": 1980,
+        "avg_rating": 4.36,
+        "avg_trust_score": 84.5,
+        "avg_pos_pct": 82.8,
+        "avg_neg_pct": 12.5
+      }
+    ]
+  }
+  ```
+  *(Khi người dùng bấm vào 1 cụm, gọi `GET /api/apps?cluster_code=<cluster_code>` để lọc danh sách ứng dụng thuộc cụm đó).*
+
+- **`GET /api/insights/anomalies?limit=30`** *(cache 60s, tối đa `100`)* — Top ứng dụng/sản phẩm phát hiện **bão bình luận tiêu cực** gần nhất (Z-score Anomaly Detection):
+  ```json
+  {
+    "count": 30,
+    "items": [
+      {
+        "entity_key": "...",
+        "item_name": "Facebook",
+        "source_domain": "google_play",
+        "persona": { "cluster_code": "moderate_mixed", "cluster_label": "Trải nghiệm trung bình" },
+        "anomaly_summary": {
+          "anomaly_days_count": 111,
+          "latest_anomaly_date": "2026-...",
+          "max_zscore": 1139.56
+        },
+        "scorecard": { "total_reviews": 676767, "avg_rating": 2.95, "trust_score": 53.1 }
+      }
+    ]
+  }
+  ```
+
 ---
 
-## 3. Gợi ý Thiết kế 4 Màn hình Frontend (UX cho Người dùng Cuối)
+## 3. Gợi ý Thiết kế 5 Màn hình Frontend (UX cho Người dùng Cuối)
 
 1. **Trang chủ (`/`):**
-   - Hero section với **Thanh tìm kiếm lớn** (debounce 300ms gọi `/api/apps?q=...`) + bộ lọc nhanh Nền tảng & Thể loại.
-   - KPI tổng quan từ `/api/overview` (VD: *"31.5 triệu bình luận • 9,213 ứng dụng phân tích bởi AI"*).
+   - Hero section với **Thanh tìm kiếm lớn** (debounce 300ms gọi `/api/apps?q=...`) + bộ lọc nhanh Nền tảng (`Google Play`, `App Store`, `Tiki`), Thể loại và **Cụm K-Means (`cluster_code`)**.
+   - KPI tổng quan từ `/api/overview` (VD: *"35.3 triệu bình luận • 11,142 ứng dụng & sản phẩm phân tích bởi AI"*).
    - 3 hàng thẻ từ `/api/highlights`: *Top Uy tín AI*, *Phổ biến nhất*, *Cảnh báo lệch Sao–Lời*.
-2. **Trang Chi tiết App (`/app/:entity_key`):**
-   - Header: Tên App, Nền tảng badge (`Google Play` / `App Store`), Thể loại, **Điểm Tin Cậy AI (0–100)** + badge `verdict_label` (`recommended` xanh / `consider` vàng / `warning` đỏ).
-   - Khối **Ưu điểm (`pros`) vs. Nhược điểm (`cons`)** dạng pill/tag — bấm vào tag sẽ tự lọc danh sách bình luận bên dưới theo đúng khía cạnh đó!
-   - Biểu đồ **8 Khía cạnh** (Horizontal Bar hoặc Radar Chart) + Biểu đồ **Xu hướng theo thời gian** (`/timeline`).
+2. **Trang Khai phá Dữ liệu — Data Mining Insights (`/insights`):**
+   - **Khối Phân cụm Chân dung K-Means (`/api/insights/clusters`):** Hiển thị 5 thẻ/biểu đồ cột nhóm app (*Ứng dụng phổ biến quy mô lớn*, *Uy tín & ổn định*, *Trải nghiệm trung bình*, *Lệch Sao–Lời*, *Cảnh báo nhiều phàn nàn*) kèm số lượng app, Sao TB, Trust Score TB. Khi bấm vào 1 cụm → lọc danh sách app bằng `GET /api/apps?cluster_code=<cluster_code>`.
+   - **Khối Cảnh báo Bão Tiêu cực (`/api/insights/anomalies?limit=30`):** Bảng/thẻ cảnh báo các ứng dụng có lượng chê tăng đột biến (hiển thị tên app, ngày bão gần nhất `latest_anomaly_date`, số ngày bão `anomaly_days_count`, `max_zscore`), bấm vào mở thẳng trang Chi tiết App.
+3. **Trang Chi tiết App (`/app/:entity_key`):**
+   - Header: Tên App, Nền tảng badge (`Google Play` / `App Store` / `Tiki`), Thể loại, **Điểm Tin Cậy AI (0–100)**, badge `verdict_label`, **Huy hiệu Chân dung K-Means (`persona.cluster_label`)** và **Badge cảnh báo đỏ** nếu `anomaly_summary.anomaly_days_count > 0`.
+   - Khối **Ưu điểm (`pros`) vs. Nhược điểm (`cons`)** theo khía cạnh + **Tag cụm từ Khen/Chê N-gram (`top_pos_phrases` màu xanh, `top_neg_phrases` màu đỏ kèm số lần xuất hiện)** — bấm vào tag sẽ lọc danh sách bình luận bên dưới theo từ khóa đó.
+   - Biểu đồ **8 Khía cạnh** (Horizontal Bar / Radar) + Biểu đồ **Xu hướng theo thời gian (`/timeline`)**: mặc định hiển thị đường tích lũy (`cum_*`), có nút chuyển sang chế độ theo ngày và **đánh dấu chấm đỏ/hình thoi** ở các ngày có `is_anomaly: true` (kèm tooltip `anomaly_zscore`).
    - Trình duyệt bình luận (`/reviews`) có tab lọc `Tất cả / Tích cực / Trung tính / Tiêu cực` + phân trang.
-3. **Trang So sánh App (`/compare`):**
-   - Cho người dùng chọn 2–3 ứng dụng bất kỳ → gọi `/api/compare?keys=...` hiển thị cột so sánh Trust Score, % Tích cực, % Tiêu cực và Radar Chart 8 khía cạnh.
-4. **Trang Thử nghiệm AI (`/nlp-check`):**
+4. **Trang So sánh App (`/compare`):**
+   - Cho người dùng chọn 2–3 ứng dụng bất kỳ → gọi `/api/compare?keys=...` hiển thị cột so sánh Trust Score, Cụm K-Means, % Tích cực, % Tiêu cực và Radar Chart 8 khía cạnh.
+5. **Trang Thử nghiệm AI (`/nlp-check`):**
    - Ô nhập bình luận tiếng Việt + chọn số sao → gọi `POST /api/nlp/analyze` hiển thị nhãn cảm xúc & khía cạnh realtime.
 
 ---
@@ -193,6 +241,19 @@ export async function suggestApps(keyword, limit = 5) {
   if (!res.ok) return [];
   const data = await res.json();
   return data.items || [];
+}
+
+// 5. Lấy thống kê các cụm K-Means (App Personas) & Cảnh báo bão tiêu cực (Anomaly)
+export async function getPersonaClusters() {
+  const res = await fetch(`${API_BASE}/api/insights/clusters`);
+  if (!res.ok) throw new Error(`API error: ${res.status}`);
+  return res.json();
+}
+
+export async function getAnomalyAlerts(limit = 30) {
+  const res = await fetch(`${API_BASE}/api/insights/anomalies?limit=${limit}`);
+  if (!res.ok) throw new Error(`API error: ${res.status}`);
+  return res.json();
 }
 ```
 

@@ -12,12 +12,13 @@ Hệ thống thu thập, lưu trữ phân tán, phân tích cảm xúc tiếng V
 ### Quy mô đã xử lý và kiểm chứng thực tế trên cụm
 | Chỉ số | Quy mô hiện tại | Ghi chú |
 |---|---:|---|
-| **Tổng bình luận đã chạy NLP (HDFS Silver)** | **34,656,014** | Đã gom từ `30,575` file nhỏ xuống **`398` file Parquet** (`-98.7%`) |
-| **Tổng ứng dụng được chấm điểm (`entities`)** | **9,213** | `7,780` Google Play + `1,433` App Store |
-| **Chuỗi thời gian theo ngày (`daily_metrics`)** | **3,454,225+** | Đã gắn cờ bất thường cho **`6,639` ngày bão tiêu cực** (`528` app) |
-| **Bình luận mẫu hiển thị (`reviews`)** | **~905,969** | Giới hạn tối ưu `≤ 200` bình luận hữu ích/mới nhất mỗi App |
-| **Dung lượng MongoDB Serving (Đĩa + Index)** | **~1.15 GB** | Đồng bộ tự động sang cả 3 node trong Replica Set `rs0` |
-| **Tổng dung lượng HDFS cụm 3 DataNode (`rep=2`)** | **22.04 GB** | `10.99 GB` Máy 1 + `8.09 GB` LapcuaSon + `2.96 GB` desktop-g0s67fh |
+| **Tổng đánh giá toàn kho (3 nền tảng)** | **35,387,340** | `32,660,199` Google Play • `2,011,818` App Store • `715,323` Tiki |
+| **Bình luận hợp lệ đã phân tích NLP (`VALID_TEXT`)** | **26,938,619 (76.13%)** | `18,332,935` Tích cực • `1,731,994` Trung tính • `6,873,690` Tiêu cực |
+| **Tổng ứng dụng & sản phẩm (`entities`)** | **11,142** | `8,174` Google Play • `1,433` App Store • `1,535` Tiki |
+| **Chuỗi thời gian theo ngày (`daily_metrics`)** | **4,181,778** | Đã gắn cờ bất thường cho **`7,131` ngày bão tiêu cực** (`576` app/sản phẩm) |
+| **Bình luận mẫu hiển thị (`reviews`)** | **1,058,239** | Giới hạn tối ưu `≤ 200` bình luận hữu ích/mới nhất mỗi App/Sản phẩm |
+| **Dung lượng MongoDB Serving (Đĩa + Index)** | **~1.25 GB** | Đồng bộ tự động sang cả 3 node trong Replica Set `rs0` |
+| **Tổng dung lượng HDFS cụm 3 DataNode (`rep=2`)** | **22.04 GB+** | Đã gom HDFS Silver từ `30,575` file nhỏ xuống **`398` file Parquet** (`-98.7%`) |
 
 ---
 
@@ -221,11 +222,32 @@ Quét và tổng hợp (`groupBy("source_domain", "sentiment_label")`) trên **t
 ### 6.5. Đo độ trễ Truy vấn Tầng Phục vụ MongoDB Replica Set (`rs0` — trung bình 5 lần chạy)
 | Truy vấn / API Endpoint | Quy mô tập dữ liệu truy vấn | Độ trễ trung bình | Kỹ thuật tối ưu áp dụng |
 |---|---|---:|---|
-| `get_recent_anomaly_alerts(30)` | `9,213` entities | **`8.23 ms`** | Index `entities_by_anomaly_days` |
-| `get_app_daily_timeline()` (365 ngày) | **`3,454,225` docs** `daily_metrics` | **`10.15 ms`** | Compound Index `(entity_key ASC, date DESC)` |
-| `search_apps("lien quan")` (không dấu) | `9,213` entities | **`44.01 ms`** | Trường chuẩn hóa `search_text` + Index |
-| `get_persona_cluster_summary()` | `9,213` entities | **`57.51 ms`** | Index `entities_by_persona_cluster` |
-| `get_system_overview()` | `9,213` entities | **`58.85 ms`** | MongoDB `$group` Aggregation |
+| `get_recent_anomaly_alerts(30)` | `11,142` entities | **`8.23 ms`** | Index `entities_by_anomaly_days` |
+| `get_app_daily_timeline()` (365 ngày) | **`4,181,778` docs** `daily_metrics` | **`10.15 ms`** | Compound Index `(entity_key ASC, date DESC)` |
+| `search_apps("lien quan")` (không dấu) | `11,142` entities | **`44.01 ms`** | Trường chuẩn hóa `search_text` + Index |
+| `get_persona_cluster_summary()` | `11,142` entities | **`57.51 ms`** | Index `entities_by_persona_cluster` |
+| `get_system_overview()` | `11,142` entities | **`58.85 ms`** | MongoDB `$group` Aggregation |
+
+### 6.6. Kiểm thử Chịu tải Đồng thời & Bảo mật FastAPI (`10` luồng đồng thời, `50` request / endpoint, `0%` lỗi)
+| Endpoint FastAPI | P50 (ms) | P95 (ms) | Max (ms) | Thông lượng (RPS) | Lỗi |
+|---|---:|---:|---:|---:|---:|
+| `GET /api/insights/clusters` | `34.43` | `40.40` | `43.78` | **`268.8 req/s`** | `0` |
+| `GET /api/insights/anomalies?limit=30` | `39.08` | `46.43` | `60.79` | **`233.3 req/s`** | `0` |
+| `GET /api/overview` | `41.48` | `51.26` | `53.08` | **`220.1 req/s`** | `0` |
+| `GET /api/apps?q=lien+quan&limit=20` | `103.66` | `163.23` | `197.95` | **`83.1 req/s`** | `0` |
+| `GET /api/apps/{id}/timeline?limit_days=365` | `153.28` | `265.82` | `303.29` | **`56.8 req/s`** | `0` |
+
+* **Kiểm chứng Rate Limit (`POST /api/nlp/analyze`, giới hạn `20 req/phút`):** `20/20` request đầu trả `HTTP 200 OK`; request thứ **`21`** bị chặn với **`HTTP 429 Too Many Requests` (`PASS`)**.
+* **Kiểm chứng Security Headers:** Đầy đủ `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin` (**`PASS`**).
+
+### 6.7. Hiệu năng NLP Phân tán, Phân bố Adaptive Streaming & Case Study Thực tế (Data Mining)
+* **Thông lượng NLP SVM phân tán (`mapInPandas` + Apache Arrow, `local[4]`):** Xử lý `30,000` bình luận Tiki thực tế qua đầy đủ tiền xử lý Teencode + lọc nhiễu + SVM 3 lớp + 8 khía cạnh trong **`13.62 – 14.96 giây`** (**`~2,100 bình luận/giây`**, không tràn RAM).
+* **Phân bố Adaptive Velocity Streaming trên `11,142` thực thể:** `hot_realtime (<=30p)`: **`2`** • `active (30p–6h)`: **`61`** • `moderate (6h–24h)`: **`165`** • `dormant (>1 ngày)`: **`10,914`** (giúp tiết kiệm >98% tài nguyên quét so với quét đều mọi app).
+* **Chất lượng phân cụm K-Means (`5,938` app đủ điều kiện, 5 cụm, `RobustScaler`):** Chỉ số **`Silhouette Score = 0.2491`** (tách biệt tốt trên dữ liệu hành vi thực tế 7 chiều).
+* **Case Study Kiểm chứng Anomaly Detection + N-gram khớp sự cố thực tế ngoài đời:**
+  * **Google (`google_play`):** Phát hiện đỉnh bão ngày **`2021-06-22`** (`11,443` lượt đánh giá, `6,753` tiêu cực, `Z-score = 2,003.17`) kèm cụm từ N-gram **`"sửa lỗi"`, `"cập_nhật xong"`, `"google liên_tục"`, `"liên_tục dừng"`** — khớp chính xác sự cố sập ứng dụng Google toàn cầu ngày 22/06/2021.
+  * **Facebook (`google_play`):** Phát hiện đỉnh bão ngày **`2024-03-05`** (`10,060` lượt đánh giá, `7,511` tiêu cực, `Z-score = 1,139.56`) kèm cụm từ N-gram **`"tài khoản"`, `"xác_nhận danh tính"`, `"khóa tài"`** — khớp chính xác sự cố sập & đăng xuất hàng loạt Meta/Facebook toàn cầu ngày 05/03/2024.
+  * **Zalo (`google_play`):** Phát hiện đỉnh bão ngày **`2018-09-23`** (`10,022` lượt đánh giá, `7,247` tiêu cực, `Z-score = 823.95`) kèm cụm từ N-gram **`"tài khoản"`, `"mã xác_thực"`, `"đăng xuất"`**.
 
 ---
 

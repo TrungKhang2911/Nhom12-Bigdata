@@ -531,6 +531,7 @@ def run_batch_pipeline(
     skip_mongo: bool = False,
     sample_limit: int = 0,
     max_serving_reviews_per_app: Optional[int] = None,
+    source_domain_filter: Optional[str] = None,
     settings: Optional[Settings] = None,
     spark: Optional[SparkSession] = None,
     db=None,
@@ -612,6 +613,8 @@ def run_batch_pipeline(
                 new_silver_written = True
 
         full_silver = spark_sess.read.parquet(eff_silver)
+        if sync_mongo_only and source_domain_filter:
+            full_silver = full_silver.filter(F.col("source_domain") == str(source_domain_filter))
         total_silver_rows = int(full_silver.count())
 
         gold_tables = compute_gold_tables(full_silver)
@@ -623,22 +626,30 @@ def run_batch_pipeline(
         if not skip_mongo:
             if sync_mongo_only or full_refresh or not silver_exists:
                 silver_for_mongo = full_silver
+                gold_for_mongo = gold_tables
+            elif new_silver_written and affected_entity_keys:
+                silver_for_mongo = full_silver.filter(F.col("entity_key").isin(affected_entity_keys))
+                # Chỉ đồng bộ các App/ngày bị ảnh hưởng thay vì ghi đè lại toàn bộ 3.45M dòng cũ trên MongoDB
+                gold_for_mongo = {
+                    tbl_name: tbl_df.filter(F.col("entity_key").isin(affected_entity_keys))
+                    for tbl_name, tbl_df in gold_tables.items()
+                }
             elif new_silver_written:
-                silver_for_mongo = (
-                    full_silver.filter(F.col("entity_key").isin(affected_entity_keys))
-                    if affected_entity_keys
-                    else full_silver
-                )
+                silver_for_mongo = full_silver
+                gold_for_mongo = gold_tables
             else:
                 silver_for_mongo = None
-            mongo_stats = sync_spark_outputs_to_mongo(
-                gold_tables=gold_tables,
-                new_silver_df=silver_for_mongo,
-                run_id=run_id,
-                settings=cfg,
-                max_reviews_per_app=max_serving_reviews_per_app,
-                db=db,
-            )
+                gold_for_mongo = None
+
+            if gold_for_mongo is not None:
+                mongo_stats = sync_spark_outputs_to_mongo(
+                    gold_tables=gold_for_mongo,
+                    new_silver_df=silver_for_mongo,
+                    run_id=run_id,
+                    settings=cfg,
+                    max_reviews_per_app=max_serving_reviews_per_app,
+                    db=db,
+                )
 
         elapsed = round(time.perf_counter() - t0, 2)
         summary = {
@@ -886,6 +897,12 @@ def compact_silver_files(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(
         description="Chạy PySpark Batch / Incremental Batch ETL + NLP SVM trên HDFS và đồng bộ MongoDB."
     )
@@ -901,6 +918,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--sync-mongo-only",
         action="store_true",
         help="Bỏ qua chạy NLP, chỉ đọc thẳng tầng HDFS Silver có sẵn để đồng bộ lại sang MongoDB.",
+    )
+    parser.add_argument(
+        "--source-domain",
+        default=None,
+        help="Chỉ đồng bộ riêng 1 nền tảng khi chạy --sync-mongo-only (VD: tiki, google_play, app_store).",
     )
     parser.add_argument("--skip-mongo", action="store_true", help="Chỉ ghi HDFS Silver/Gold, bỏ qua đồng bộ MongoDB.")
     parser.add_argument("--sample-limit", type=int, default=0, help="Giới hạn số dòng để test nhanh (0 = toàn bộ).")
@@ -982,6 +1004,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         skip_mongo=args.skip_mongo,
         sample_limit=args.sample_limit,
         max_serving_reviews_per_app=args.max_serving_reviews_per_app,
+        source_domain_filter=args.source_domain,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0

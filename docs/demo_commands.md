@@ -87,10 +87,36 @@ docker exec nhom12-kafka-rs kafka-metadata-quorum --bootstrap-server 100.84.230.
 # Demo 3 — Kiểm thử tự động toàn hệ thống (24/24 PASS)
 .\.venv\Scripts\python.exe -m unittest tests.test_mongo tests.test_hdfs_spark_system tests.test_data_mining tests.test_nlp_pipeline -v
 
-# Demo 4 — Chaos Test MongoDB Failover (tắt thử Primary trên Máy 1 -> đo Máy 2/3 tự lên Primary sau ~10s)
+# Demo 4 — Chaos Test Chịu Lỗi (Giả lập tắt nóng từng tầng để chứng minh HA)
+
+## 4A. Giả lập sập 1 MongoDB Primary (tự bầu Primary mới sau ~10s)
 docker stop nhom12-mongo-rs
-# (Kiểm tra từ Máy 2/3 thấy PRIMARY mới, sau đó bật lại Máy 1:)
+# Kiểm tra từ Máy 2 hoặc Máy 3 (sẽ thấy 1 trong 2 máy kia tự lên PRIMARY):
+# docker exec nhom12-mongo-rs mongosh -u admin -p changeme --authenticationDatabase admin --eval "rs.status().members.map(m => ({name: m.name, state: m.stateStr, health: m.health}))"
+# Bật lại Máy 1 (tự đồng bộ & gia nhập lại cụm):
 docker start nhom12-mongo-rs
+
+## 4B. Giả lập sập 1 Kafka Leader (tự bầu Leader mới, không mất tin)
+# Trên máy đang làm Kafka Leader (VD: Máy 2 LapcuaSon):
+docker stop nhom12-kafka-rs
+# Trên Máy 1 kiểm tra Quorum mới (thấy Leader chuyển sang Node 1 hoặc Node 3):
+docker exec nhom12-kafka-rs kafka-metadata-quorum --bootstrap-server 100.84.230.46:9092 describe --replication
+# Bật lại Kafka trên máy vừa tắt:
+docker start nhom12-kafka-rs
+
+## 4C. Giả lập sập 1 HDFS DataNode (dữ liệu vẫn đọc bình thường nhờ rep=2)
+# Trên Máy 2 hoặc Máy 3: bấm Ctrl + C ở cửa sổ `hdfs datanode`
+# Trên Máy 1 kiểm tra vẫn đọc được file bình thường (0 lỗi, không mất block):
+D:\hadoop-3.3.6\bin\hdfs.cmd dfs -ls -h /nhom12/silver/reviews | Select-Object -First 10
+D:\hadoop-3.3.6\bin\hdfs.cmd dfsadmin -report | Select-String -Pattern "Live datanodes|Missing blocks"
+# Bật lại DataNode trên máy vừa tắt (tự nối lại sau 3s):
+# D:\hadoop-3.3.6\bin\hdfs.cmd datanode
+
+## 4D. Giả lập sập 1 Spark Worker (Master tự giao task sang 2 Worker còn lại)
+# Trên Máy 2 hoặc Máy 3: bấm Ctrl + C ở cửa sổ `start_spark_worker.ps1`
+# Mở http://100.84.230.46:8080 thấy chuyển sang 2 Alive Workers (8 cores) -> cụm vẫn nhận job bình thường!
+# Bật lại Worker trên máy vừa tắt:
+# powershell -ExecutionPolicy Bypass -File .\scripts\start_spark_worker.ps1
 ```
 
 ---

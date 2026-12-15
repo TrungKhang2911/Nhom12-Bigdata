@@ -9,6 +9,7 @@ Gồm 4 phân hệ:
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -151,16 +152,16 @@ def _render_Explorer_tab() -> None:
         return
 
     k1, k2, k3, k4, k5 = st.columns(5)
-    k1.metric("📱 Tổng số Ứng dụng", f"{overview['total_apps']:,}")
-    k2.metric("💬 Tổng đánh giá (HDFS)", f"{overview['total_reviews']:,}")
+    k1.metric("Ứng dụng & Sản phẩm", f"{overview['total_apps']:,}")
+    k2.metric("Tổng đánh giá", f"{overview['total_reviews']:,}")
     k3.metric(
-        "✍️ Bình luận hợp lệ (NLP)",
+        "Bình luận hợp lệ",
         f"{overview['valid_reviews']:,}",
-        delta=f"Lọc {overview['noise_reviews']:,} rỗng/rác",
+        delta=f"Lọc {overview['noise_reviews']:,} nhiễu",
         delta_color="off",
     )
-    k4.metric("⭐ Điểm sao trung bình", f"{overview['overall_avg_rating']:.2f} / 5.0")
-    k5.metric("😊 Tỷ lệ Tích cực (NLP)", f"{overview['overall_pos_pct']:.1f}%")
+    k4.metric("Điểm sao TB", f"{overview['overall_avg_rating']:.2f} / 5.0")
+    k5.metric("Tích cực (NLP)", f"{overview['overall_pos_pct']:.1f}%")
 
     if overview["total_apps"] == 0:
         st.info(
@@ -179,10 +180,10 @@ def _render_Explorer_tab() -> None:
         anomaly_alerts = []
 
     if clusters or anomaly_alerts:
-        with st.expander("🧠 Khai phá Dữ liệu: Phân cụm K-Means (App Personas) & 🚨 Cảnh báo Bão Tiêu Cực", expanded=False):
+        with st.expander("Phân cụm K-Means & Cảnh báo Bão Tiêu cực", expanded=False):
             dm_c1, dm_c2 = st.columns([1.25, 1.0])
             with dm_c1:
-                st.markdown("**📊 Phân bổ Cụm Chân dung Ứng dụng (K-Means)**")
+                st.markdown("**Phân bổ Cụm K-Means**")
                 if clusters:
                     c_df = pd.DataFrame(
                         [
@@ -201,7 +202,7 @@ def _render_Explorer_tab() -> None:
                 else:
                     st.info("Chưa có dữ liệu phân cụm K-Means. Hãy chạy Data Mining ở Tab Quản trị.")
             with dm_c2:
-                st.markdown("**🚨 Top 10 Cảnh báo Bão Bình luận Tiêu cực gần nhất**")
+                st.markdown("**Top 10 Cảnh báo Bão Tiêu cực**")
                 if anomaly_alerts:
                     a_rows = []
                     for doc in anomaly_alerts:
@@ -224,8 +225,8 @@ def _render_Explorer_tab() -> None:
     f1, f2, f3, f4, f5 = st.columns([2.1, 1.0, 1.1, 1.35, 1.35])
     with f1:
         q = st.text_input(
-            "🔎 Tìm kiếm theo tên App, Package ID hoặc Nhà phát triển (hỗ trợ không dấu)",
-            placeholder="VD: lien quan, shopee, zalo, ngan hang, Free Fire...",
+            "Tìm kiếm",
+            placeholder="Tên app, sản phẩm, package ID hoặc nhà phát triển...",
         )
     with f2:
         plat_opts = ["all", *overview["platforms"]]
@@ -320,7 +321,7 @@ def _render_Explorer_tab() -> None:
 
     c_chart, c_pick = st.columns([2.2, 1.0])
     with c_chart:
-        st.subheader("🗺️ Bản đồ Tương quan Điểm Sao vs. Độ Hài Lòng Thực Tế (NLP)")
+        st.subheader("Tương quan Điểm Sao & Tỷ lệ Tích cực (NLP)")
         fig_scatter = px.scatter(
             df_apps,
             x="Sao TB",
@@ -341,7 +342,7 @@ def _render_Explorer_tab() -> None:
         st.plotly_chart(fig_scatter, use_container_width=True)
 
     with c_pick:
-        st.subheader("🎯 Chọn xem sâu 1 App")
+        st.subheader("Xem nhanh hồ sơ")
         selected_name = st.selectbox(
             "Chọn ứng dụng để mở Hồ sơ Chuyên sâu",
             options=df_apps["entity_key"].tolist(),
@@ -359,7 +360,7 @@ def _render_Explorer_tab() -> None:
             st.session_state["selected_entity_key"] = selected_name
             st.toast(f"Đã chọn {sel_row['Tên Ứng dụng']}! Hãy bấm sang Tab '📊 Hồ sơ Đánh giá 1 App' bên trên.")
 
-    st.subheader(f"📋 Bảng Xếp Hạng Ứng Dụng ({len(df_apps)} ứng dụng)")
+    st.subheader(f"Bảng xếp hạng ({len(df_apps)} kết quả)")
     st.dataframe(
         df_apps.drop(columns=["entity_key"]),
         use_container_width=True,
@@ -738,7 +739,7 @@ def _render_ops_and_ingest_tab() -> None:
     # =========================================================================
     # 1. TRẠNG THÁI 3 DỊCH VỤ HẠ TẦNG (HDFS • KAFKA • MONGODB)
     # =========================================================================
-    st.subheader("🖧 1. Trạng thái Hạ tầng Big Data (HDFS • Kafka • MongoDB)")
+    st.subheader("1. Trạng thái Hạ tầng")
     hdfs_st = check_hdfs_status(cfg)
     kafka_st = check_kafka_status(cfg.kafka_bootstrap_servers)
     mongo_st = check_mongo_status()
@@ -792,7 +793,7 @@ def _render_ops_and_ingest_tab() -> None:
     # 2. THÔNG TIN DỮ LIỆU & DUNG LƯỢNG CÁC TẦNG (LOCAL • HDFS 3 TẦNG • MONGODB)
     # =========================================================================
     st.divider()
-    st.subheader("💾 2. Tổng quan Dữ liệu & So sánh Dung lượng các Tầng Lưu trữ")
+    st.subheader("2. Dung lượng các Tầng Lưu trữ")
 
     local_parquets: List[Dict[str, Any]] = []
     local_total_mb = 0.0
@@ -874,7 +875,7 @@ def _render_ops_and_ingest_tab() -> None:
     # 3. GIÁM SÁT DỮ LIỆU MỚI TỪ STREAMING & LỊCH ADAPTIVE VELOCITY
     # =========================================================================
     st.divider()
-    st.subheader("⚡ 3. Giám sát Dữ liệu Thêm Mới từ Streaming & Lịch Adaptive Velocity")
+    st.subheader("3. Streaming & Lịch Adaptive")
 
     if mongo_st["online"]:
         stm_summary = get_streaming_activity_summary(limit_reviews=25)
@@ -966,7 +967,7 @@ def _render_ops_and_ingest_tab() -> None:
         # 4. NHẬT KÝ CHẠY CÁC TẦNG DỮ LIỆU (PIPELINE RUNS)
         # =====================================================================
         st.divider()
-        st.subheader("📜 4. Nhật ký Chạy các Tầng Dữ liệu (`pipeline_runs`)")
+        st.subheader("4. Nhật ký Pipeline")
         stage_filter = st.radio(
             "Lọc theo luồng xử lý",
             options=["all", "spark_batch_etl_nlp", "spark_streaming_microbatch"],
@@ -1003,11 +1004,8 @@ def _render_ops_and_ingest_tab() -> None:
     # 5. CÔNG CỤ NẠP PARQUET NGOÀI LUỒNG & CHẠY PYSPARK
     # =========================================================================
     st.divider()
-    st.subheader("📥 5. Nạp Thêm Dữ Liệu Parquet Ngoài Luồng & Vận hành PySpark")
-    st.caption(
-        "Dùng khi bạn tự crawl xong file mới hoặc nhận file `.parquet` từ thành viên khác (VD: `google_play_son.parquet`, `app_store.parquet`, `tiki.parquet`). "
-        "Hệ thống tự đẩy lên HDFS Bronze và chạy **Incremental Spark NLP** (chỉ xử lý `record_id` mới)."
-    )
+    st.subheader("5. Nạp Parquet & Vận hành Spark")
+    st.caption("Đẩy file `.parquet` lên HDFS Bronze và chạy Incremental Spark NLP theo `record_id` mới.")
 
     candidate_files: List[Path] = []
     for folder in (cfg.crawled_data_dir, cfg.incoming_data_dir):
@@ -1172,9 +1170,11 @@ def _render_ops_and_ingest_tab() -> None:
     if st.button("🧠 Chạy Data Mining (K-Means + Anomaly + N-gram ~1-2 phút)", use_container_width=True):
         with st.spinner("Đang chạy K-Means phân cụm 9.213 app, Anomaly Detection và trích xuất N-gram Khen/Chê..."):
             try:
+                sub_env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
                 proc_dm = subprocess.run(
                     [sys.executable, "-m", "src.processing.data_mining_job", "--all", "--ngram-source", "mongo"],
                     cwd=str(ROOT_DIR),
+                    env=sub_env,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
@@ -1218,9 +1218,11 @@ def _render_ops_and_ingest_tab() -> None:
 def _run_spark_batch_subprocess(extra_args: List[str]) -> Dict[str, Any]:
     """Chạy `src.processing.spark_batch_job` bằng tiến trình con độc lập để tránh lỗi Py4J WinError 10061 trên Streamlit."""
     cmd = [sys.executable, "-m", "src.processing.spark_batch_job", *extra_args]
+    sub_env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
     proc = subprocess.run(
         cmd,
         cwd=str(ROOT_DIR),
+        env=sub_env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -1238,10 +1240,8 @@ def _run_spark_batch_subprocess(extra_args: List[str]) -> Dict[str, Any]:
 
 def _render_nlp_playground_tab() -> None:
     cfg = load_settings()
-    st.subheader("🧪 Phòng Thử Nghiệm Mô Hình NLP Tiếng Việt Trực Tiếp")
-    st.caption(
-        "Kiểm chứng trực tiếp bộ tiền xử lý Teencode + Lọc nhiễu 70.000 từ + Mô hình SVM 3 lớp (`3_Max_Single_F1_SVM.pkl`) + Bóc tách 8 khía cạnh."
-    )
+    st.subheader("Kiểm thử Mô hình NLP Tiếng Việt")
+    st.caption("Tiền xử lý Teencode • Lọc nhiễu • Phân loại SVM 3 lớp • Trích xuất 8 khía cạnh.")
 
     samples = {
         "(Tự nhập bình luận...)": ("", 5),
@@ -1295,35 +1295,61 @@ def _render_nlp_playground_tab() -> None:
 
 def main() -> None:
     st.set_page_config(
-        page_title="Nhóm 12 - Hệ thống Tra cứu & Đánh giá App (HDFS + Spark NLP)",
+        page_title="ReviewPulse — Nhóm 12 Big Data",
         page_icon="📊",
         layout="wide",
+        initial_sidebar_state="collapsed",
+    )
+
+    st.markdown(
+        """
+        <style>
+        .block-container { padding-top: 1.4rem; padding-bottom: 2rem; max-width: 1400px; }
+        #MainMenu, footer { visibility: hidden; }
+        [data-testid="stMetric"] {
+            background: rgba(148, 163, 184, 0.08);
+            border: 1px solid rgba(148, 163, 184, 0.22);
+            border-radius: 10px;
+            padding: 12px 14px;
+        }
+        [data-testid="stMetricLabel"] { font-size: 0.82rem; opacity: 0.85; }
+        [data-testid="stMetricValue"] { font-size: 1.45rem; font-weight: 700; }
+        .stTabs [data-baseweb="tab-list"] { gap: 8px; border-bottom: 1px solid rgba(148, 163, 184, 0.25); }
+        .stTabs [data-baseweb="tab"] { padding: 8px 16px; font-weight: 600; font-size: 0.95rem; }
+        .app-header-title { font-size: 1.75rem; font-weight: 700; margin-bottom: 0.1rem; letter-spacing: -0.02em; }
+        .app-header-sub { font-size: 0.88rem; opacity: 0.72; margin-bottom: 1rem; }
+        </style>
+        """,
+        unsafe_allow_html=True,
     )
 
     with st.sidebar:
-        st.title("📊 Nhóm 12 Big Data")
-        st.caption("HUST IT4931 — HDFS • PySpark • Kafka • SVM NLP • MongoDB")
-        auto_refresh = st.toggle("🔄 Tự động làm mới (30s)", value=False)
-        if st.button("🔃 Làm mới dữ liệu ngay", use_container_width=True):
+        st.markdown("### ReviewPulse")
+        st.caption("Nhóm 12 • IT4931 Big Data")
+        auto_refresh = st.toggle("Tự động làm mới (30s)", value=False)
+        if st.button("Làm mới dữ liệu", use_container_width=True):
             st.rerun()
         st.divider()
-        st.markdown(
-            "**Kiến trúc vận hành:**\n"
-            "- **Data Lake:** Hadoop HDFS 3.3.6 (`Bronze` / `Silver` / `Gold`)\n"
-            "- **Xử lý:** PySpark Batch & Structured Streaming (`mapInPandas` SVM)\n"
-            "- **Streaming:** Kafka Adaptive Polling theo quy mô App\n"
-            "- **Serving DB:** MongoDB 7.0 Local\n"
-            "- **Tool Crawl riêng:** `streamlit run src/ui/crawler_ui.py`"
+        st.caption(
+            "**Stack vận hành:**\n"
+            "• HDFS 3.3.6 (3 DataNodes)\n"
+            "• PySpark 3.5.1 + SVM NLP\n"
+            "• Kafka KRaft (3 Brokers)\n"
+            "• MongoDB 7.0 (`rs0` 3 Nodes)"
         )
 
-    st.title("🛠️ Trung Tâm Giám Sát & Kiểm Thử Big Data — Nhóm 12 (Dev / Data Ops)")
+    st.markdown(
+        '<div class="app-header-title">ReviewPulse — Data Ops & Analytics</div>'
+        '<div class="app-header-sub">Nhóm 12 IT4931 • HDFS Medallion • Spark NLP & K-Means • Kafka Streaming • MongoDB Replica Set</div>',
+        unsafe_allow_html=True,
+    )
 
     tab1, tab2, tab3, tab4 = st.tabs(
         [
-            "🛠️ 1. Giám sát Hạ tầng, 3 Tầng Dữ liệu & Streaming",
-            "🔍 2. Khám phá & Xếp hạng App",
-            "📊 3. Phân tích Chuyên sâu 1 App",
-            "🧪 4. Kiểm thử NLP SVM Trực tiếp",
+            "Hạ tầng & Vận hành",
+            "Khám phá & Xếp hạng",
+            "Hồ sơ Ứng dụng",
+            "Kiểm thử NLP",
         ]
     )
     with tab1:

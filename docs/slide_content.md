@@ -235,10 +235,11 @@
 | Cấu hình cụm Spark | Tổng dòng quét | Thời gian | Thông lượng | Tăng tốc |
 | :--- | :---: | :---: | :---: | :---: |
 | **1 Worker (`4 cores`)** | `34.656.014` | `24,46 giây` | `1.416.844 dòng/giây` | `1,00×` |
-| **2 Workers (`8 cores`)** *(tùy chọn bổ sung)* | `34.656.014` | *[Điền sau khi đo 3 máy]* | *[Điền sau]* | *[Điền sau]* |
 | **3 Workers (`12 cores`)** | `34.656.014` | **`16,39 giây`** | **`2.114.461 dòng/giây`** | **`1,49×` (+49%)** |
 
 - **Thông lượng NLP phân tán (`mapInPandas` + Arrow, `local[4]`):** `30.000` bình luận Tiki trong **`13,62 – 14,96 giây`** (**`~2.100 BL/giây`**).
+- **Streaming End-to-End & Distributed Lock:** Khóa phân tán MongoDB chặn xung đột ghi HDFS chính xác (`3,59s`); luồng `50` bình luận qua Kafka 3-Node (`0,13s` produce / `0,74s` consume) → Spark NLP → HDFS + MongoDB `rs0` đạt khớp **`100%` (`50/50`)**.
+- **Nhận xét kỹ thuật:** Trên mạng VPN gia đình (Tailscale WAN), băng thông truyền chéo block giữa các laptop (ví dụ `2W` đọc `35,39M` dòng mất `152,79s` khi mạng relay/chậm) là yếu tố giới hạn tốc độ chính — không phải CPU.
 
 ---
 
@@ -259,13 +260,13 @@
 
 ---
 
-## SLIDE 22 — KIỂM THỬ 4: KHẢ NĂNG CHỊU LỖI CỤM 4 TẦNG (CHAOS TEST)
-| Thành phần giả lập sập | Hành động thử nghiệm | Kết quả phục hồi thực tế |
+## SLIDE 22 — KIỂM THỬ 4: KHẢ NĂNG CHỊU LỖI CỤM 4 TẦNG (CHAOS TEST — ĐÃ BẤM GIỜ THỰC TẾ)
+| Thành phần giả lập sập | Hành động thử nghiệm | Kết quả phục hồi & Thời gian đo thực tế |
 | :--- | :--- | :--- |
-| **MongoDB Primary (Máy 1)** | `docker stop nhom12-mongo-rs` | **Máy 3 (`100.94.158.70`) tự lên `PRIMARY`**, FastAPI & Web Vercel vẫn trả **`HTTP 200 OK` đủ `11.142` thực thể** *(điền số giây chính xác nếu đo thêm)* |
-| **Kafka Broker 1 (Máy 1)** | `docker stop nhom12-kafka-rs` | **Node 3 tự lên Controller/Leader**, 2 Broker còn lại duy trì Quorum `2/3` thông suốt, `0` mất tin |
-| **HDFS DataNode** | Tắt 1 DataNode | `Missing blocks = 0`, vẫn đọc/ghi dữ liệu bình thường nhờ `dfs.replication = 2` |
-| **Spark Worker** | Tắt 1 Worker khi chạy job | Spark Master tự chuyển task sang 2 Worker còn lại, job hoàn tất không lỗi |
+| **MongoDB Primary (Máy 1)** | `docker stop nhom12-mongo-rs` | **Máy 3 (`100.94.158.70`) tự bầu lên `PRIMARY` sau `3,80s`**, truy vấn sống OK sau **`3,83s`** (đủ **`11.142` thực thể**); bật lại rejoin sau **`3,05s`** |
+| **Kafka Broker 1 (Máy 1)** | `docker stop nhom12-kafka-rs` | 2 Broker còn lại giữ Quorum `2/3`, gửi/nhận **`50/50` tin nhắn (`acks=all`, `0` mất gói)** trong `0,22s / 1,16s`; bật lại bắt kịp **`Lag = 0` sau `10,95s`** |
+| **HDFS DataNode 1** | Tắt riêng `DataNode` (giữ `NameNode`) | Đọc ngay **`233.170` dòng** từ 2 DataNode còn lại (**`0` gián đoạn**, `11,50s`), `fsck HEALTHY` / **`Missing = 0`** (`9.352/9.352` blocks); bật lại rejoin sau **`7,23s`** |
+| **Spark Worker 1** | Tắt nóng `Worker + Executor` ở giây `+4s` giữa job | Master tự bắt `Lost executor 2`, dồn task sang 2 Worker còn lại, job **`SUCCEEDED` đủ `2.011.818` dòng (`0` lỗi)**; bật lại rejoin sau **`6,15s`** |
 
 ---
 

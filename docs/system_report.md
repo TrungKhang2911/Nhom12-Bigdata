@@ -218,6 +218,7 @@ Quét và tổng hợp (`groupBy("source_domain", "sentiment_label")`) trên **t
 | **3 Workers (`12 cores`)** | `34,656,014` | **`16.39 giây`** | **`2,114,461 dòng/giây`** | **`1.49×`** |
 
 * **Kiểm chứng toàn vẹn khử trùng lặp (Deduplication Integrity):** Đưa `1,000` bản ghi (cố tình chèn `50` bản ghi trùng `record_id`) qua `dropDuplicates(["record_id"])` trên cụm Spark 3 Worker → kết quả đầu ra chính xác **`950` bản ghi duy nhất (`PASS`)**.
+* **Kiểm chứng bổ sung sau khi nạp `tiki.parquet` (`35,387,340` dòng, `2 Workers / 8 cores` qua Tailscale WAN):** Hoàn thành quét toàn kho `35,387,340` dòng (3 nguồn: `32,660,199` Google Play, `2,011,818` App Store, `715,323` Tiki) trong `152.79 giây` (`231,609 dòng/giây`, `0` lỗi) — cho thấy khi các Worker đọc chéo block qua mạng VPN gia đình (Tailscale WAN), băng thông mạng trở thành nút cổ chai chính thay vì CPU.
 
 ### 6.5. Đo độ trễ Truy vấn Tầng Phục vụ MongoDB Replica Set (`rs0` — trung bình 5 lần chạy)
 | Truy vấn / API Endpoint | Quy mô tập dữ liệu truy vấn | Độ trễ trung bình | Kỹ thuật tối ưu áp dụng |
@@ -248,6 +249,22 @@ Quét và tổng hợp (`groupBy("source_domain", "sentiment_label")`) trên **t
   * **Google (`google_play`):** Phát hiện đỉnh bão ngày **`2021-06-22`** (`11,443` lượt đánh giá, `6,753` tiêu cực, `Z-score = 2,003.17`) kèm cụm từ N-gram **`"sửa lỗi"`, `"cập_nhật xong"`, `"google liên_tục"`, `"liên_tục dừng"`** — khớp chính xác sự cố sập ứng dụng Google toàn cầu ngày 22/06/2021.
   * **Facebook (`google_play`):** Phát hiện đỉnh bão ngày **`2024-03-05`** (`10,060` lượt đánh giá, `7,511` tiêu cực, `Z-score = 1,139.56`) kèm cụm từ N-gram **`"tài khoản"`, `"xác_nhận danh tính"`, `"khóa tài"`** — khớp chính xác sự cố sập & đăng xuất hàng loạt Meta/Facebook toàn cầu ngày 05/03/2024.
   * **Zalo (`google_play`):** Phát hiện đỉnh bão ngày **`2018-09-23`** (`10,022` lượt đánh giá, `7,247` tiêu cực, `Z-score = 823.95`) kèm cụm từ N-gram **`"tài khoản"`, `"mã xác_thực"`, `"đăng xuất"`**.
+
+### 6.8. Kiểm thử End-to-End Streaming & Khóa Phân tán (Distributed Lock)
+* **Kiểm chứng Distributed Lock (`system_locks` trên MongoDB `rs0`):** Tiến trình Batch giữ khóa `hdfs_silver_write_lock` trong `3.5s` → tiến trình Streaming tự phát hiện khóa và tạm dừng đúng **`3.59 giây`**, chỉ tiếp tục chạy ngay khi Batch nhả khóa (`cross_process_blocked = True`, `lock_cleaned = True`, **`PASS`**).
+* **Kiểm chứng End-to-End Streaming (`50` bình luận qua cụm Kafka 3-Node → Spark NLP SVM → Dual-Sink HDFS + MongoDB `rs0`):**
+  * Kafka Produce (`50` msgs, `RF=3`, `acks=all`): **`0.13 giây`**.
+  * Kafka Consume (`50/50` msgs): **`0.74 giây`**.
+  * Spark Clean + NLP SVM + Dual-Sink (HDFS `rep=2` & MongoDB `rs0`): **`26.29 giây`** (tổng độ trễ E2E bao gồm khởi động SparkSession lạnh: **`33.84 giây`**).
+  * **Độ khớp toàn vẹn:** `produced = 50` → `consumed = 50` → `nlp = 50` → `hdfs = 50` → `mongo = 50` (**`100.0%`**, `0` mất gói).
+
+### 6.9. Kiểm thử Chịu lỗi Bấm giờ trên cả 4 Tầng Phân tán (Chaos Testing — 3 Máy Tailscale)
+| Tầng giả lập sập | Thao tác tắt nóng (trên Máy 1) | Thời gian chuyển dự phòng / phục vụ | Kiểm chứng toàn vẹn dữ liệu | Thời gian bật lại & Rejoin |
+|---|---|---:|---|---:|
+| **1. MongoDB Primary (`rs0`)** | `docker stop nhom12-mongo-rs` | Bầu **`PRIMARY` mới (`100.94.158.70`) trong `3.80s`**; truy vấn sống OK sau **`3.83s`** | Đủ **`11,142` entities**, `0` mất dữ liệu | **`3.05s`** (`SECONDARY`, `health=1`) |
+| **2. Kafka Broker 1 (KRaft)** | `docker stop nhom12-kafka-rs` | 2 Broker còn lại giữ Quorum `2/3`; gửi `50` gói (`acks=all`) trong **`0.22s`**, nhận trong **`1.16s`** | Khớp **`50/50` tin nhắn (`0` mất gói)** | **`10.95s`** (cả 3 node **`Lag = 0`**) |
+| **3. HDFS DataNode 1** | Tắt riêng tiến trình `DataNode` (giữ `NameNode`) | Đọc ngay phân vùng `google_play/2025-01` (**`233,170` dòng**) từ 2 DataNode còn lại trong **`11.50s` (`0` gián đoạn)** | `hdfs fsck`: **`Status: HEALTHY`**, **`9,352/9,352` blocks (`100%`)**, **`Missing = 0`** | **`7.23s`** (`Live datanodes (3)`) |
+| **4. Spark Worker 1** | Tắt nóng `Worker + Executor` ở giây thứ `+4.0s` giữa job | Spark Master tự bắt `Lost executor 2`, hạ từ `12 → 8 cores` và chạy lại task bị mất trên Worker 2 & 3 | Job kết thúc **`SUCCEEDED`**, khớp chính xác **`2,011,818 / 2,011,818` dòng** (`0` lỗi) | **`6.15s`** (`3/3` Workers `ALIVE`) |
 
 ---
 

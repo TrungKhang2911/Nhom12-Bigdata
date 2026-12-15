@@ -14,15 +14,15 @@ Tài liệu này tổng hợp toàn bộ **12 bài kiểm thử (6 nhóm)** bám
 | **1. HDFS Data Lake** | **T1.1** | Phân bổ Block & Nhân bản (`rep=2`) trên 3 DataNode | Số block/máy, `Under replicated = 0`, `Missing = 0` | 3 máy | ✅ Đã có số đo |
 | | **T1.2** | Tối ưu Small Files (`--compact-silver` Atomic Swap) | Số file trước/sau (`30.575 → 398`, `-98,7%`), khớp 100% `34,65M` dòng | 1–3 máy | ✅ Đã có số đo |
 | | **T1.3** | Chuẩn hóa Schema đa nguồn & Khử trùng lặp (`LEFT ANTI JOIN`) | Gộp 3 nguồn không lỗi; `1.000` dòng (50 trùng) → `950`; chạy lại = `0` dòng mới | 1–3 máy | ✅ Đã có số đo |
-| **2. PySpark Batch** | **T2.1** | Mở rộng ngang Spark (`1` vs `2` vs `3` Workers trên `34,65M` dòng) | Thời gian (s), thông lượng (`dòng/giây`), hệ số tăng tốc | 3 máy | 🟡 Đã có `1` & `3` Worker; thêm mốc `2` Worker |
+| **2. PySpark Batch** | **T2.1** | Mở rộng ngang Spark (`1` vs `2` vs `3` Workers trên `34,65M–35,39M` dòng) | `1W: 24,46s` → `3W: 16,39s (1,49×)` trên `34,65M` dòng; `2W (8c)` chạy đủ `35,39M` dòng (`152,79s` qua Tailscale WAN) | 3 máy | ✅ Đã có số đo |
 | | **T2.2** | Hiệu năng NLP phân tán (`mapInPandas` + Apache Arrow) | **`~2.100 BL/giây`** (`13,62–14,96s` / `30.000` BL Tiki, `local[4]`, 0 OOM) | 1 máy | ✅ Đã có số đo |
 | **3. AI / NLP & Data Mining** | **T3.1** | Chất lượng Mô hình SVM 3 lớp & Bộ lọc nhiễu Tiếng Việt | `26,94M` hợp lệ (`76,13%`) trên `35,39M` tổng; 11/11 ca biên PASS | 1 máy | ✅ Đã có số đo |
 | | **T3.2** | Chất lượng Khai phá Dữ liệu (`11.142` app/sản phẩm) | **Silhouette Score = `0,2491`**; Case Study khớp sự cố thật (Google `22/06/2021`, Facebook `05/03/2024`) | 1 máy | ✅ Đã có số đo |
 | **4. Streaming & Lock** | **T4.1** | Thuật toán Lập lịch Adaptive Velocity + Backoff | `hot: 2` • `active: 61` • `moderate: 165` • `dormant: 10.914` | 1 máy | ✅ Đã có số đo |
-| | **T4.2** | Độ trễ End-to-End Streaming & Distributed Lock | Thời gian `Kafka → Spark → HDFS & MongoDB`, khớp 100%; Batch lock chặn xung đột | 1 máy | 🟡 Cần đo bổ sung (khi bật Kafka + HDFS) |
+| | **T4.2** | Độ trễ End-to-End Streaming & Distributed Lock | Lock chặn & tự nhả sau `3,59s`; `50/50` BL qua Kafka 3-Node (`0,13s` produce / `0,74s` consume) → Spark NLP → HDFS + MongoDB `rs0` khớp **`100%`** (`33,84s`) | 3 máy | ✅ Đã có số đo |
 | **5. Serving & API** | **T5.1** | Tối ưu Truy vấn MongoDB (Before vs After) | Timeline `4,18M` docs (`10,15 ms`), Overview (`58,85 ms`), Search (`44 ms`), cắt gọn `-703,5 MB` | 1–3 máy | ✅ Đã có số đo |
 | | **T5.2** | Chịu tải đồng thời (`P50 / P95 / RPS`) & Bảo mật FastAPI | `56,8 – 268,8 req/s` (`0` lỗi), `P95` `40–266 ms`; Rate Limit `429` + Security Headers **PASS** | 1 máy | ✅ Đã có số đo |
-| **6. Chịu lỗi (Chaos Test)** | **T6.1** | Bấm giờ Failover tự động trên cả 4 tầng phân tán | Thời gian bầu Leader/Primary mới (giây), `0` mất dữ liệu, dịch vụ tự hồi phục | **3 máy** | 🔴 Cần bấm giờ chính xác 4 tầng |
+| **6. Chịu lỗi (Chaos Test)** | **T6.1** | Bấm giờ Failover tự động trên cả 4 tầng phân tán | MongoDB Primary **`3,80s`** (rejoin `3,05s`) • Kafka Broker **`0` mất gói** (rejoin `10,95s`) • HDFS DataNode **`0` gián đoạn / `0` Missing** (rejoin `7,23s`) • Spark Worker **`SUCCEEDED 2,01M` dòng** (rejoin `6,15s`) | **3 máy** | ✅ Đã có số đo |
 
 ---
 

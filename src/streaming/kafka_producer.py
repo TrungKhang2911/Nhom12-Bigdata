@@ -7,11 +7,17 @@ from src.ingestion.common import dumps
 class RawReviewProducer:
     def __init__(self, bootstrap_servers, topic):
         self.topic = topic
+        servers = [
+            s.strip().replace("localhost:", "127.0.0.1:")
+            for s in bootstrap_servers.split(",")
+            if s.strip()
+        ]
         self.producer = KafkaProducer(
-            bootstrap_servers=bootstrap_servers.split(','),
-            acks='all', retries=3,
-            value_serializer=lambda value: dumps(value).encode('utf-8'),
-            key_serializer=lambda key: key.encode('utf-8'),
+            bootstrap_servers=servers,
+            acks="all",
+            retries=3,
+            value_serializer=lambda value: dumps(value).encode("utf-8"),
+            key_serializer=lambda key: key.encode("utf-8"),
         )
 
     def send(self, event):

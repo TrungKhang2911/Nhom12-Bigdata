@@ -1,0 +1,4 @@
+volumes:
+  mongo_rs_data:
+    external: true
+    name: nhom12-bigdata_mongo_data

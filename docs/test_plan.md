@@ -72,3 +72,18 @@ Toàn bộ các bài dưới đây chạy trực tiếp trên **Máy 1** (không
 - **Deduplication Integrity:** `1.000` đầu vào (50 trùng) → **`950` duy nhất (`PASS`)**.
 - **Data Mining (`11.142` thực thể, `139,59s`):** K-Means `5` cụm (`1,82s`, `5.938` app), Anomaly Detection (`93,6s`, `576` app / `7.131` ngày), N-gram (`41,09s`, `5.615` app).
 - **MongoDB Serving Latency:** Anomaly Alerts **`8,23 ms`**, Timeline `3,45M+` docs **`10,15 ms`**, Search không dấu **`44,01 ms`**, Clusters **`57,51 ms`**, Overview `$group` **`58,85 ms`**.
+- **Pure NLP Throughput (`30.000` bình luận 100% có chữ `≥ 10` ký tự, TB `89` ký tự, `local[4]`):** **`15,45 giây`** (**`1.941 bình luận/giây`**, `96,1%` `VALID_TEXT`).
+
+---
+
+## 5. Kết Quả Các Thử Nghiệm Bổ Sung Chuyên Sâu (Đã Hoàn Tất 100%)
+
+1. **[x] Mở rộng ngang Spark (`1` vs `2` Workers) trên mẫu ngẫu nhiên đồng nhất (`2.020.023` dòng, `16` phân vùng đều, `rep = 2`):**
+   - `1 Worker (4c)`: **`7,49s`** (`269.623 dòng/s`) vs `2 Workers (8c)`: **`8,72s`** (`231.631 dòng/s`) → chứng minh với tác vụ nhỏ trên mạng Tailscale VPN, chi phí mạng vượt lợi ích song song; mở rộng ngang chỉ phát huy rõ ở quy mô lớn (`34,65M` dòng: `24,46s → 16,39s`, `1,49×`).
+2. **[x] Stress Test Streaming chạm trần `5.000` bình luận 100% có chữ (`maxOffsetsPerTrigger = 5000`, TB `84,6` ký tự):**
+   - Kafka Produce (`acks=all`): **`2,06s`** (`2.426 tin/s`) • Kafka Consume: **`0,74s`** • Spark Clean + NLP SVM + 8 khía cạnh + Dual-Sink (HDFS & MongoDB): **`30,54s`** → tổng **`31,28s`** (`~160 BL/s ≈ 575.000 BL/giờ`), khớp **`5.000 / 5.000` (`100%`)**, `96,1%` `VALID_TEXT`, `0` OOM.
+3. **[x] Thống kê thực tế lượng bình luận đưa vào mỗi giờ (`daily_metrics` & `pipeline_runs`):**
+   - Thực tế phát sinh toàn hệ thống: **`285 – 390 BL/giờ`** (30 ngày gần nhất `6.850 BL/ngày`, giai đoạn 2024–2026 `9.360 BL/ngày`, ngày đỉnh `03/07/2026` đạt `51.031 BL/ngày ≈ 2.126 BL/giờ`).
+   - Nhật ký Streaming thực tế (`141` micro-batch, `83.115` BL): chạy liên tục ổn định **`2.932 BL/giờ`**; pha quét bù cao điểm **`50.374 BL/giờ`** (~`8,4%` công suất trần `600.000 BL/giờ`).
+4. **[x] So sánh MongoDB Trước vs Sau Compound Index (`4,19 triệu` dòng `daily_metrics`, Messenger 365 ngày):**
+   - Không Index (`COLLSCAN`): **`2.082,21 ms` (`2,08s`)** → Có Compound Index `(entity_key ASC, date DESC)`: **`7,86 ms`** (**nhanh gấp `265,0×`**).

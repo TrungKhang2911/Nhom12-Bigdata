@@ -242,7 +242,7 @@ Quét và tổng hợp (`groupBy("source_domain", "sentiment_label")`) trên **t
 * **Kiểm chứng Security Headers:** Đầy đủ `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin` (**`PASS`**).
 
 ### 6.7. Hiệu năng NLP Phân tán, Phân bố Adaptive Streaming & Case Study Thực tế (Data Mining)
-* **Thông lượng NLP SVM phân tán (`mapInPandas` + Apache Arrow, `local[4]`):** Xử lý `30,000` bình luận Tiki thực tế qua đầy đủ tiền xử lý Teencode + lọc nhiễu + SVM 3 lớp + 8 khía cạnh trong **`13.62 – 14.96 giây`** (**`~2,100 bình luận/giây`**, không tràn RAM).
+* **Thông lượng NLP SVM thuần (`mapInPandas` + Apache Arrow, `local[4]`):** Xử lý `30,000` bình luận tiếng Việt **100% có nội dung** (`≥ 10` ký tự, độ dài trung bình `89` ký tự, `96.1%` `VALID_TEXT`) qua đầy đủ tiền xử lý Teencode + lọc nhiễu + SVM 3 lớp + 8 khía cạnh trong **`15.45 giây`** (**`1,941 bình luận/giây`**, không tràn RAM). *(Trên tập thô lẫn rỗng Tiki đạt `13.62 – 14.96s`, `~2,100 BL/giây`.)*
 * **Phân bố Adaptive Velocity Streaming trên `11,142` thực thể:** `hot_realtime (<=30p)`: **`2`** • `active (30p–6h)`: **`61`** • `moderate (6h–24h)`: **`165`** • `dormant (>1 ngày)`: **`10,914`** (giúp tiết kiệm >98% tài nguyên quét so với quét đều mọi app).
 * **Chất lượng phân cụm K-Means (`5,938` app đủ điều kiện, 5 cụm, `RobustScaler`):** Chỉ số **`Silhouette Score = 0.2491`** (tách biệt tốt trên dữ liệu hành vi thực tế 7 chiều).
 * **Case Study Kiểm chứng Anomaly Detection + N-gram khớp sự cố thực tế ngoài đời:**
@@ -252,11 +252,12 @@ Quét và tổng hợp (`groupBy("source_domain", "sentiment_label")`) trên **t
 
 ### 6.8. Kiểm thử End-to-End Streaming & Khóa Phân tán (Distributed Lock)
 * **Kiểm chứng Distributed Lock (`system_locks` trên MongoDB `rs0`):** Tiến trình Batch giữ khóa `hdfs_silver_write_lock` trong `3.5s` → tiến trình Streaming tự phát hiện khóa và tạm dừng đúng **`3.59 giây`**, chỉ tiếp tục chạy ngay khi Batch nhả khóa (`cross_process_blocked = True`, `lock_cleaned = True`, **`PASS`**).
-* **Kiểm chứng End-to-End Streaming (`50` bình luận qua cụm Kafka 3-Node → Spark NLP SVM → Dual-Sink HDFS + MongoDB `rs0`):**
-  * Kafka Produce (`50` msgs, `RF=3`, `acks=all`): **`0.13 giây`**.
-  * Kafka Consume (`50/50` msgs): **`0.74 giây`**.
-  * Spark Clean + NLP SVM + Dual-Sink (HDFS `rep=2` & MongoDB `rs0`): **`26.29 giây`** (tổng độ trễ E2E bao gồm khởi động SparkSession lạnh: **`33.84 giây`**).
-  * **Độ khớp toàn vẹn:** `produced = 50` → `consumed = 50` → `nlp = 50` → `hdfs = 50` → `mongo = 50` (**`100.0%`**, `0` mất gói).
+* **Kiểm chứng Stress Test Streaming chạm trần `5,000` bình luận 100% có chữ (`maxOffsetsPerTrigger = 5000`, TB `84.6` ký tự, `96.1%` `VALID_TEXT`):**
+  * Kafka Produce (`5,000` msgs, `acks=all`): **`2.06 giây`** (**`2,426` tin/giây**).
+  * Kafka Consume (`5,000/5,000` msgs): **`0.74 giây`**.
+  * Spark Clean + NLP SVM + 8 khía cạnh + Dual-Sink (HDFS & MongoDB `rs0`): **`30.54 giây`** → tổng 1 micro-batch chạm trần **`31.28 giây`** (**`~160` BL/giây ≈ `575,000` BL/giờ**), khớp **`5,000 / 5,000` (`100.0%`)**, `0` OOM.
+* **Lưu lượng Streaming thực tế đo từ hệ thống:** Toàn hệ thống phát sinh trung bình **`285 – 390` BL/giờ** (ngày cao điểm `03/07/2026`: `51,031` BL/ngày ≈ `2,126` BL/giờ); nhật ký thực tế `pipeline_runs` (`141` micro-batch, `83,115` BL) ghi nhận **`2,932` BL/giờ** khi chạy ổn định và **`50,374` BL/giờ** khi quét bù cao điểm (chỉ chiếm **`~8.4%`** công suất trần `600,000` BL/giờ).
+* **So sánh MongoDB Trước vs Sau Compound Index (`4,191,809` docs `daily_metrics`, Messenger 365 ngày):** Không có Index (`COLLSCAN`): **`2,082.21 ms` (`2.08 giây`)** → Có Compound Index `(entity_key ASC, date DESC)`: **`7.86 ms`** (**nhanh hơn gấp `265.0×`**).
 
 ### 6.9. Kiểm thử Chịu lỗi Bấm giờ trên cả 4 Tầng Phân tán (Chaos Testing — 3 Máy Tailscale)
 | Tầng giả lập sập | Thao tác tắt nóng (trên Máy 1) | Thời gian chuyển dự phòng / phục vụ | Kiểm chứng toàn vẹn dữ liệu | Thời gian bật lại & Rejoin |

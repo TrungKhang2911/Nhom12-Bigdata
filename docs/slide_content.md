@@ -1,8 +1,8 @@
 # NỘI DUNG SLIDE THUYẾT TRÌNH — NHÓM 12 BIG DATA (IT4931)
 
-> **Hệ thống:** **ReviewPulse** — Thu thập, Lưu trữ Phân tán, Phân tích Cảm xúc NLP & Khai phá Dữ liệu Bình luận Ứng dụng / Sản phẩm  
-> **Quy mô:** ~**26 slides** (4 phần rõ ràng, thời lượng thuyết trình ~15–20 phút)  
-> **Ghi chú:** Mục *[Gợi ý hình ảnh]* chỉ ra ảnh chụp màn hình/sơ đồ nên dán vào từng slide khi làm PowerPoint/Canva.
+> **Hệ thống:** **ReviewPulse** — Thu thập, Lưu trữ Phân tán, Phân tích Cảm xúc & Khai phá Dữ liệu Đánh giá Đa nền tảng  
+> **Quy mô:** **18 slides** (5 phần tuyến tính, chuẩn văn phong học thuật — không trùng lặp, thời lượng ~15–18 phút)  
+> **Ghi chú:** Mục *[Gợi ý hình ảnh]* chỉ dẫn sơ đồ hoặc ảnh chụp màn hình nên bố trí trên từng slide.
 
 ---
 
@@ -16,162 +16,136 @@
 ---
 
 ## SLIDE 2 — MỤC LỤC
-1. **Phần 1:** Giới thiệu bài toán & Quy mô dữ liệu
-2. **Phần 2:** Kiến trúc Hệ thống & Pipeline Xử lý (Lambda + Medallion 4 tầng)
-3. **Phần 3:** Tính năng, Mô hình NLP Tiếng Việt & Khai phá Dữ liệu (Data Mining)
-4. **Phần 4:** Triển khai Cụm 3 Máy, Kiểm thử Định lượng & Hướng phát triển
+1. **Phần 1:** Đặt vấn đề & Quy mô Dữ liệu *(Slides 3–4)*
+2. **Phần 2:** Kiến trúc Lambda & Triển khai Phân tán *(Slides 5–9)*
+3. **Phần 3:** Phân tích Cảm xúc (NLP) & Khai phá Dữ liệu *(Slides 10–13)*
+4. **Phần 4:** Thực nghiệm & Đánh giá Hệ thống *(Slides 14–16)*
+5. **Phần 5:** Sản phẩm, Hướng Phát triển & Kết luận *(Slides 17–18)*
 
 ---
 
-# PHẦN 1: GIỚI THIỆU BÀI TOÁN & QUY MÔ DỮ LIỆU
+# PHẦN 1: ĐẶT VẤN ĐỀ & QUY MÔ DỮ LIỆU
 
-## SLIDE 3 — BÀI TOÁN & MỤC TIÊU
-### Vấn đề thực tế
-- Người dùng thường chỉ nhìn **điểm sao trung bình**, nhưng thực tế nhiều app/sản phẩm có **sao cao nhưng bình luận phàn nàn nặng** (lỗi cập nhật, lag, khóa tài khoản, hàng kém chất lượng).
-- Dữ liệu bình luận phân tán trên nhiều nền tảng (**Google Play, App Store, Tiki**) với cấu trúc khác nhau, chứa nhiều **nhiễu tiếng Việt** (teencode, chỉ thả emoji, chấm sao không chữ, spam).
-- Quy mô hàng chục triệu bình luận không thể xử lý bằng công cụ đơn máy (Pandas/Excel) mà đòi hỏi hạ tầng Big Data phân tán.
+## SLIDE 3 — BÀI TOÁN THỰC TẾ & MỤC TIÊU HỆ THỐNG
+### Đặt vấn đề
+- **Sai lệch từ điểm sao trung bình:** Nhiều ứng dụng/sản phẩm có điểm đánh giá cao nhưng nội dung phản hồi thực tế tồn tại nhiều phàn nàn nghiêm trọng (lỗi cập nhật, giật lag, khóa tài khoản, chất lượng sản phẩm kém).
+- **Dữ liệu đa nguồn & nhiễu ngôn ngữ:** Đánh giá phân tán trên nhiều nền tảng (**Google Play, App Store, Tiki**) với lược đồ không đồng nhất và tỷ lệ nhiễu tiếng Việt cao (viết tắt teencode, ký tự biểu cảm, đánh giá rỗng, spam).
+- **Thách thức quy mô lớn:** Khối lượng hàng chục triệu bản ghi vượt quá giới hạn bộ nhớ và năng lực xử lý của công cụ đơn nút, đòi hỏi kiến trúc lưu trữ và tính toán phân tán.
 
 ### Mục tiêu hệ thống
-- Xây dựng pipeline **Batch + Near Real-Time Streaming** thu thập và xử lý tự động đa nền tảng.
-- Chạy **NLP tiếng Việt phân tán** (SVM 3 lớp + 8 khía cạnh) và **Data Mining** (K-Means, Anomaly Detection, N-gram) trên toàn bộ kho dữ liệu.
-- Triển khai **phân tán thật cả 4 tầng trên 3 máy qua Tailscale (chi phí \$0)**, kèm Web người dùng cuối & bảng điều khiển Data Ops.
+- **Tích hợp & chuẩn hóa dữ liệu lớn:** Tự động thu thập, chuẩn hóa lược đồ và lọc nhiễu hàng chục triệu đánh giá đa nền tảng, kết hợp cập nhật liên tục dữ liệu mới.
+- **Phân tích cảm xúc & khai phá tri thức:** Đánh giá cảm xúc tiếng Việt theo khía cạnh, định lượng độ tin cậy, phân cụm hành vi ứng dụng và cảnh báo sớm các đợt phản hồi tiêu cực bất thường.
+- **Triển khai phân tán & phục vụ trực tuyến:** Vận hành ổn định trên cụm 3 nút có khả năng chịu lỗi, cung cấp giao diện tra cứu cho người dùng cuối và bảng giám sát vận hành cho quản trị viên.
 
 ---
 
-## SLIDE 4 — QUY MÔ DỮ LIỆU THỰC TẾ ĐÃ XỬ LÝ
-*(Trình bày dạng 4–5 thẻ KPI lớn)*
-- **35.387.340** tổng lượt đánh giá (3 nền tảng):
-  - Google Play: `32.660.199` đánh giá (`8.174` app)
-  - App Store: `2.011.818` đánh giá (`1.433` app)
-  - Tiki: `715.323` đánh giá (`1.535` sản phẩm)
-- **26.938.619 (76,13%)** bình luận có chữ hợp lệ chạy NLP (`18,33M` Tích cực • `1,73M` Trung tính • `6,87M` Tiêu cực).
-- **11.142** ứng dụng & sản phẩm đã chấm điểm (`entities`).
-- **4.181.778** bản ghi chuỗi thời gian theo ngày (`daily_metrics`).
-- **1.058.239** bình luận mẫu nổi bật phục vụ tra cứu nhanh (`≤ 200`/app).
+## SLIDE 4 — QUY MÔ & PHÂN BỔ DỮ LIỆU THỰC TẾ
+### Chỉ số tổng quan (nửa trên)
+| **35,39 triệu** | **11.142** | **26,94 triệu (76,1%)** | **1,06 triệu** |
+| :---: | :---: | :---: | :---: |
+| Tổng lượt đánh giá | Ứng dụng & sản phẩm | Bình luận hợp lệ cho NLP | Bình luận mẫu phục vụ tra cứu |
+
+### Phân bổ theo 3 nguồn dữ liệu (nửa dưới)
+| Nguồn dữ liệu | Loại thực thể | Số thực thể | Số lượt đánh giá | Tỷ trọng |
+| :--- | :--- | :---: | :---: | :---: |
+| **Google Play** | Ứng dụng Android | `8.174` | `32.660.199` | `92,3%` |
+| **App Store** | Ứng dụng iOS | `1.433` | `2.011.818` | `5,7%` |
+| **Tiki** | Sản phẩm TMĐT | `1.535` | `715.323` | `2,0%` |
+| **Tổng cộng** | **Đa nền tảng** | **`11.142`** | **`35.387.340`** | **`100%`** |
+
+- **Phân bố nhãn cảm xúc (trên `26,94M` bình luận hợp lệ):** **68,1% Tích cực** (`18,33M`) • **25,5% Tiêu cực** (`6,87M`) • **6,4% Trung tính** (`1,73M`). *(Minh họa bằng thanh tỷ lệ ngang 3 màu ở cuối slide)*
 
 ---
 
-# PHẦN 2: KIẾN TRÚC HỆ THỐNG & PIPELINE XỬ LÝ
+# PHẦN 2: KIẾN TRÚC LAMBDA & TRIỂN KHAI PHÂN TÁN
 
-## SLIDE 5 — KIẾN TRÚC TỔNG THỂ (LAMBDA + MEDALLION 4 TẦNG PHÂN TÁN)
-- **Mô hình:** Kết hợp **Lambda Architecture** (Batch Layer + Speed Layer + Serving Layer) và **Medallion Data Lake** (`Bronze → Silver → Gold`).
-- **Phân tán trọn vẹn 4 tầng trên 3 laptop qua Tailscale Mesh VPN:**
-  1. **Thu thập:** Crawler đa nền tảng + Adaptive Velocity Scheduler → **Kafka 7.6.1 KRaft (3 Broker, `RF=3`)**.
-  2. **Lưu trữ:** **Hadoop HDFS 3.3.6 (`1 NameNode + 3 DataNodes`, `rep=2`)** chia 3 tầng Bronze / Silver / Gold.
-  3. **Xử lý & AI:** **PySpark 3.5.1 Standalone (`1 Master + 3 Workers`, `12 Cores / 10 GB RAM`)** chạy Batch NLP, Structured Streaming & Data Mining.
-  4. **Phục vụ:** **MongoDB 7.0 Replica Set (`rs0` — 3 Nodes)** → **FastAPI (`:8000`) + Cloudflare Tunnel → Frontend Vercel** & **Streamlit Data Ops (`:8501`)**.
-- *[Gợi ý hình ảnh: Chèn sơ đồ kiến trúc Mermaid từ `docs/system_report.md` Mục 2]*
+## SLIDE 5 — KIẾN TRÚC TỔNG THỂ: LAMBDA ARCHITECTURE + MEDALLION
+- **Mô hình kiến trúc:** Kết hợp **Lambda Architecture** (3 nhánh xử lý song song) với kho dữ liệu **Medallion** (`Bronze → Silver → Gold`), triển khai phân tán trên **3 nút qua mạng riêng ảo Tailscale Mesh VPN**:
+  1. **Batch Layer (Tầng xử lý lô):** Lưu trữ toàn bộ `35,39 triệu` bản ghi lịch sử trên **HDFS (3 DataNodes, `rep = 2`)** và xử lý tổng hợp chính xác bằng **PySpark Batch (3 Workers)**.
+  2. **Speed Layer (Tầng xử lý luồng):** Thu thập dữ liệu mới qua **Adaptive Crawler → Kafka KRaft (3 Broker) → Spark Structured Streaming** (micro-batch 30s) để cập nhật cận thời gian thực.
+  3. **Serving Layer (Tầng phục vụ):** Hợp nhất kết quả từ cả hai nhánh Batch & Speed vào **MongoDB Replica Set (3 nút)** → **FastAPI → Web Vercel & Streamlit**.
 
----
-
-## SLIDE 6 — SO SÁNH KIẾN TRÚC ĐỀ XUẤT VỚI LAMBDA THAM CHIẾU TRÊN LỚP
-*(Trình bày dạng bảng 3 cột — rất ăn điểm học thuật)*
-
-| Tiêu chí | Lambda lý thuyết trên lớp | Kiến trúc ReviewPulse (Nhóm 12) | Lợi ích đạt được |
-| :--- | :--- | :--- | :--- |
-| **Thu thập** | CronJob cố định theo giờ | **Adaptive Velocity Scheduler** (`10p → 7 ngày`, backoff `1.5×`) | Tiết kiệm >98% request quét app ít biến động |
-| **Xử lý lô** | Hadoop MapReduce | **PySpark Incremental Batch** (`LEFT ANTI JOIN` + `mapInPandas` Arrow) | Nhanh hơn trên RAM; không chạy lại NLP cho dòng cũ |
-| **Lưu trữ Data Lake** | 1 lớp Raw duy nhất | **Medallion 3 tầng** (`Bronze → Silver → Gold`) + **Compaction Atomic Swap** | Dễ chạy lại khi đổi model AI; trị triệt để Small Files |
-| **Đồng bộ ghi** | Tách rời 2 nhánh Batch/Speed | **Dual-Sink + MongoDB Distributed Lock (`system_locks`)** | Chống xung đột xóa `_temporary/` giữa Batch & Streaming |
-| **Phục vụ** | Tự gộp Batch View & Realtime View lúc query | **MongoDB Replica Set `rs0`** (Upsert Idempotent + Compound Index) | Truy vấn `10 ms` trên `4,18M` dòng, tự failover khi 1 máy tắt |
+- *[Gợi ý hình ảnh: Sơ đồ kiến trúc tổng thể từ `docs/system_report.md` Mục 2, đóng khung rõ 3 vùng Batch Layer / Speed Layer / Serving Layer]*
 
 ---
 
-## SLIDE 7 — TECH STACK TOÀN HỆ THỐNG
-| Tầng | Công nghệ sử dụng | Vai trò chính |
-| :--- | :--- | :--- |
-| **Thu thập & Truyền tin** | Python, WebHDFS, **Apache Kafka 7.6.1 (KRaft)** | Crawl đa nền tảng, đẩy file lớn lên Bronze, đệm luồng sự kiện (`3 Broker, RF=3`) |
-| **Lưu trữ phân tán** | **Hadoop HDFS 3.3.6**, Parquet (Snappy) | Data Lake 3 tầng Medallion (`3 DataNodes, rep=2`), lưu checkpoint Streaming |
-| **Xử lý & AI / Mining** | **PySpark 3.5.1**, Apache Arrow, **Scikit-learn (SVM, K-Means)**, PyVi | Làm sạch, lọc trùng, NLP 3 lớp + 8 khía cạnh, K-Means, Anomaly Z-score, N-gram |
-| **Cơ sở dữ liệu phục vụ** | **MongoDB 7.0 Replica Set (`rs0`)** | 3 node (`1 Primary + 2 Secondary`), Compound Index, Aggregation |
-| **Backend & Giao diện** | **FastAPI**, Uvicorn, **Cloudflare Tunnel**, **Vercel**, **Streamlit** | 11 REST API (Rate Limit, CORS, Security Headers), Web End-User & DevOps UI |
-| **Mạng & Vận hành** | **Tailscale Mesh VPN**, Docker Compose, PowerShell | Nối trực tiếp P2P 3 máy sinh viên, bật/tắt 1 lệnh (`start_project.ps1 -Cluster`) |
+## SLIDE 6 — BATCH LAYER: KHO DỮ LIỆU HDFS MEDALLION & PYSPARK BATCH
+### 1. Tổ chức Data Lake 3 lớp trên HDFS (hệ số nhân bản `rep = 2`)
+- **Lớp Bronze (Dữ liệu thô):** Lưu trữ nguyên bản dữ liệu đa nguồn theo chuẩn chung 17 thuộc tính, đảm bảo khả năng tái xử lý toàn bộ khi nâng cấp mô hình AI.
+- **Lớp Silver (Dữ liệu sạch & làm giàu):** Đã khử trùng lặp, chuẩn hóa ngôn ngữ, gắn nhãn cảm xúc và 8 khía cạnh; phân vùng vật lý theo nền tảng và tháng để tối ưu truy xuất.
+- **Lớp Gold (Dữ liệu tổng hợp):** Tập hợp 3 bảng phân tích sẵn gồm Hồ sơ ứng dụng, Điểm theo 8 khía cạnh và Chuỗi thời gian theo ngày (`4,18 triệu` bản ghi).
+
+### 2. Các cơ chế tối ưu vận hành cho PySpark Batch
+- **Xử lý tăng trưởng (Incremental Processing):** Đối chiếu mã định danh để loại bỏ bản ghi đã tồn tại, chỉ thực thi mô hình NLP trên dữ liệu mới phát sinh.
+- **Khóa phân tán (Distributed Lock):** Đồng bộ quyền ghi HDFS giữa luồng Batch và Streaming thông qua cơ chế khóa tập trung trên MongoDB, ngăn ngừa xung đột ghi đồng thời.
+- **Gom tệp nhỏ nguyên tử (Atomic Swap Compaction):** Hợp nhất hàng chục nghìn tệp Parquet kích thước nhỏ thành các tệp chuẩn, đối chiếu khớp 100% số dòng trước khi hoán đổi để giảm tải cho NameNode.
 
 ---
 
-## SLIDE 8 — TẦNG THU THẬP: KAFKA KRAFT 3 BROKER & ADAPTIVE STREAMING
-### Cụm Kafka KRaft (bỏ Zookeeper)
-- **3 Broker** trên 3 máy Tailscale (`100.84.230.46`, `100.65.251.16`, `100.94.158.70`).
-- `replication.factor = 3`, `min.insync.replicas = 2`, topic `raw_reviews`, **`Lag = 0`**.
-### Bộ lập lịch Adaptive Velocity (`periodic_producer.py`)
-- Tự tính chu kỳ quét từng app theo **vận tốc bình luận 30 ngày (`reviews_per_day`) + độ mới + backoff `1.5^k`**, biên `10 phút → 7 ngày`, quota `15 app/nền tảng/lượt`.
-- **Phân bố thực tế trên `11.142` thực thể:** `hot_realtime (≤30p)`: **`2`** • `active`: **`61`** • `moderate`: **`165`** • `dormant (>1 ngày)`: **`10.914`**.
+## SLIDE 7 — SPEED LAYER: THU THẬP THÍCH ỨNG & XỬ LÝ LUỒNG
+### 1. Cơ chế lập lịch thích ứng (Adaptive Velocity Scheduling)
+- Tự động điều chỉnh chu kỳ thu thập cho từng thực thể dựa trên **mật độ bình luận 30 ngày gần nhất** và cơ chế **giãn chu kỳ (Backoff)**:
+  - Thực thể có mật độ tương tác cao: quét liên tục **10–30 phút/lượt**.
+  - Thực thể ít biến động: tự động giãn chu kỳ lên tối đa **7 ngày/lượt**.
+- **Hiệu quả phân tầng trên `11.142` thực thể:** chỉ `2` thực thể siêu nóng và `61` thực thể hoạt động mạnh cần quét dày, `10.914` thực thể ngủ đông được giãn lịch → **giảm trên 98% lượng yêu cầu dư thừa**.
+
+### 2. Hàng đợi Kafka KRaft & Spark Structured Streaming
+- **Cụm Kafka 3 Broker (KRaft):** Tích hợp đồng thuận nội bộ (không cần Zookeeper), sao lưu dữ liệu trên cả 3 nút (`RF = 3`), đảm bảo không mất gói tin khi 1 nút ngừng hoạt động.
+- **Xử lý vi lô (Micro-batch 30 giây):** Giới hạn ngưỡng tối đa **5.000 bản ghi/đợt** nhằm kiểm soát áp lực ngược (backpressure) khi khởi động lại sau thời gian gián đoạn; ghi đồng thời (Dual-Sink) xuống HDFS và MongoDB.
 
 ---
 
-## SLIDE 9 — TẦNG LƯU TRỮ: HDFS MEDALLION & GIẢI QUYẾT SMALL FILES
-### Cấu trúc 3 tầng trên `/nhom12` (`3 DataNodes`, `dfs.replication = 2`)
-- **Bronze (`/nhom12/bronze/reviews`):** Lưu nguyên bản Parquet 17 cột + micro-batch Streaming (`--compact` gộp `part-*`).
-- **Silver (`/nhom12/silver/reviews`):** Đã làm sạch, khử trùng `record_id`, gắn nhãn NLP & 8 khía cạnh, phân vùng `(source_domain, year_month)`.
-- **Gold (`/nhom12/gold/*`):** 3 bảng tổng hợp `app_scorecards`, `app_aspect_metrics`, `daily_metrics`.
-### Bài toán thực tế đã giải quyết: Small Files Compaction (`--compact-silver`)
-- Do nhiều đợt Batch & Streaming tạo ra **`30.575` file Parquet nhỏ** trên Silver làm chậm NameNode và nhân bản HDFS.
-- Xây dựng cơ chế **Atomic Swap** (`repartition + sortWithinPartitions` → đối chiếu `count()` 100% → `rename` tức thì): giảm **`30.575 → 398` file (`-98,7%`)**, bảo toàn **`34.656.014`** dòng.
-- *[Gợi ý hình ảnh: Ảnh chụp HDFS NameNode UI `:9870` tab Datanodes đủ 3 node]*
+## SLIDE 8 — SERVING LAYER: MONGODB REPLICA SET & FASTAPI
+### 1. Cơ sở dữ liệu MongoDB Replica Set (3 nút — Quorum 2/3)
+- Cấu trúc gồm **1 nút chính (Primary)** và **2 nút dự phòng (Secondary)** xác thực nội bộ bằng khóa bảo mật; tự động bầu chọn nút chính mới khi xảy ra sự cố đơn nút.
+- **Chiến lược tối ưu truy vấn và bộ nhớ:**
+  - Thiết lập **chỉ mục tổ hợp (Compound Index)** trên bảng chuỗi thời gian `4,18 triệu` bản ghi và trường văn bản không dấu phục vụ tìm kiếm tiếng Việt.
+  - Áp dụng **chính sách cắt gọn dữ liệu phục vụ**: lưu tối đa **200 bình luận tiêu biểu** cho mỗi thực thể trên MongoDB (tiết kiệm **`703,5 MB`** dung lượng lưu trữ), toàn bộ `35,39 triệu` bản ghi lịch sử được bảo toàn trên HDFS.
+
+### 2. Dịch vụ REST API (FastAPI) & Bảo mật
+- Cung cấp **11 giao diện API** phục vụ kiến trúc tách biệt Frontend – Backend (giao diện triển khai trên **Vercel**, kết nối bảo mật HTTPS qua **Cloudflare Tunnel**).
+- Tích hợp cơ chế **giới hạn tần suất truy cập (Rate Limiting)** chống quá tải (`20 yêu cầu/phút` cho tác vụ chạy mô hình AI trực tiếp), kiểm soát truy cập chéo miền (CORS) và các tiêu đề bảo mật chuẩn HTTP.
 
 ---
 
-## SLIDE 10 — TẦNG XỬ LÝ: PYSPARK BATCH & STRUCTURED STREAMING
-### Luồng Incremental Batch (`spark_batch_job.py`)
-- Đọc đa nguồn an toàn (`_read_bronze_safely`): tự ép kiểu thống nhất giữa Google Play, App Store, Tiki (tránh lỗi lệch schema `language` / `helpful_votes`).
-- Lọc trùng **`LEFT ANTI JOIN`** theo `record_id` → chỉ chạy NLP cho bình luận mới.
-- Tối ưu phần cứng hạn chế: `D:\spark-temp`, `sortWithinPartitions` (chống OOM 120 Parquet writers), `.toLocalIterator()` chia lô 5.000 dòng, chỉ đồng bộ các App thay đổi lên MongoDB.
-### Luồng Structured Streaming (`spark_streaming_job.py`)
-- Micro-batch **30 giây**, giới hạn trần **`maxOffsetsPerTrigger = 5.000`** (chống dồn ứ khi bật lại sau nhiều ngày tắt).
-- **Dual-Sink** ghi đồng thời HDFS (`coalesce(1)`) & MongoDB, có **Distributed Lock (`system_locks`)** chờ Batch để không xung đột `_temporary/`.
+## SLIDE 9 — TRIỂN KHAI CỤM PHÂN TÁN 4 TẦNG TRÊN 3 NÚT (TAILSCALE — \$0)
+| Nút tính toán (IP Tailscale) | Lưu trữ HDFS (`rep = 2`) | Tính toán Spark | CSDL MongoDB (`rs0`) | Truyền tin Kafka |
+| :--- | :--- | :--- | :--- | :--- |
+| **Nút 1 (`100.84.230.46`)** | NameNode + DataNode 1 (`1.300` blocks) | Master + Worker 1 (`4 cores / 4 GB`) | **Primary** (`priority: 2`) | Broker 1 (Follower) |
+| **Nút 2 (`100.65.251.16`)** | DataNode 2 (`635` blocks) | Worker 2 (`4 cores / 4 GB`) | **Secondary** (`health: 1`) | Broker 2 (**Leader**) |
+| **Nút 3 (`100.94.158.70`)** | DataNode 3 (`665` blocks) | Worker 3 (`4 cores / 2 GB`) | **Secondary** (`health: 1`) | Broker 3 (Follower) |
+
+- **Tổng tài nguyên cụm:** `3 DataNodes` (`1,72 TB`, `0` block thiếu, phân bổ `635 + 665 = 1.300` khớp tuyệt đối) • `3 Spark Workers` (`12 Cores / 10 GB RAM`) • `3 MongoDB Voting Nodes` • `3 Kafka Brokers` (`Lag = 0`).
+- *[Gợi ý hình ảnh: Ảnh chụp Spark Master UI (3 Workers ALIVE) và HDFS UI (3 Live DataNodes)]*
 
 ---
 
-## SLIDE 11 — TẦNG PHỤC VỤ: MONGODB REPLICA SET (`rs0`) & FASTAPI
-### MongoDB 7.0 Replica Set (3 Voting Nodes — Quorum 2/3)
-- `1 PRIMARY` (`100.84.230.46`) + `2 SECONDARY` (`100.65.251.16`, `100.94.158.70`), xác thực nội bộ bằng `mongo-keyfile`.
-- Tối ưu hóa truy vấn & dung lượng:
-  - Compound Index `(entity_key ASC, date DESC)` trên `4,18M` `daily_metrics` → **`10,15 ms`**.
-  - Chuẩn hóa trường `search_text` không dấu tiếng Việt → tìm `"lien quan"` chỉ **`44,01 ms`**.
-  - Cắt gọn Top **`≤ 200` bình luận hữu ích/mới nhất** mỗi app → giảm **`703,5 MB`** đĩa & index.
-### FastAPI REST Server (`:8000`)
-- **11 REST Endpoints** phục vụ Frontend tách biệt (Vercel) qua Cloudflare HTTPS Tunnel.
-- Bảo mật tích hợp: **Sliding-Window Rate Limit** (`100/phút` chung, `20/phút` NLP → `HTTP 429`), **CORS**, **Security Headers**, `maxTimeMS = 5000`.
+# PHẦN 3: PHÂN TÍCH CẢM XÚC (NLP) & KHAI PHÁ DỮ LIỆU
+
+## SLIDE 10 — QUY TRÌNH NLP TIẾNG VIỆT & PHÂN TÍCH 8 KHÍA CẠNH
+1. **Tiền xử lý & Lọc nhiễu ngôn ngữ:**
+   - Chuẩn hóa từ viết tắt teencode (`ko → không`, `dc → được`, `bt → bình thường`) kết hợp từ điển 70.000 từ tiếng Việt và bảo toàn cấu trúc phủ định (`không lỗi`, `chẳng lag`).
+   - Tự động phân loại và loại bỏ dữ liệu nhiễu: bình luận rỗng (`474k`), chỉ chứa biểu tượng cảm xúc (`197k`) và spam → giữ lại **`26.938.619` (`76,13%`)** bình luận có giá trị phân tích.
+2. **Phân loại cảm xúc 3 lớp (Mô hình SVM):**
+   - Thực thi phân tán trên PySpark kết hợp bộ đệm **Apache Arrow** giúp giảm chi phí tuần tự hóa dữ liệu giữa JVM và Python, phân loại thành **Tích cực / Trung tính / Tiêu cực**.
+3. **Phân tích cảm xúc theo 8 khía cạnh (Aspect-Based Sentiment Analysis):**
+   - Tự động tách riêng đánh giá khen/chê theo 8 nhóm: *Hiệu năng/Lag • Giao diện/UX • Tính năng • Thanh toán/Giá • Hỗ trợ KH • Cập nhật/Lỗi • Bảo mật/Tài khoản • Quảng cáo*.
 
 ---
 
-## SLIDE 12 — TRUY VẾT 1 BẢN GHI THẬT XUYÊN SUỐT HỆ THỐNG (END-TO-END TRACE)
-*(Học theo cách trình bày cực trực quan của Slide 18–21 Nhóm 1)*
-- **Chọn 1 bình luận thật** (VD: 1 bình luận của *Garena Liên Quân Mobile* hoặc *Google*):
-  1. **Đầu vào Raw (Kafka / HDFS Bronze):** JSON/Parquet 17 cột gốc (`record_id`, `raw_text`: *"App giao diện đẹp nhưng cập nhật xong hay bị lag..."*, `rating: 3`, `review_time`).
-  2. **Qua Spark NLP (HDFS Silver Parquet):** Chuẩn hóa teencode → `quality_status: VALID_TEXT` → `sentiment_label: Neutral` (`score: 0.48`) → `aspects: [Giao diện (+), Hiệu năng/Lag (-), Cập nhật (-)]`.
-  3. **Lưu kho Phục vụ (MongoDB `reviews` & `entities`):** Cập nhật `trust_score`, `aspects`, `daily_metrics`, gắn nhãn K-Means & N-gram.
-  4. **Hiển thị trực quan (Web UI):** Xuất hiện trong hồ sơ App, biểu đồ 8 khía cạnh và trình duyệt bình luận.
-- *[Gợi ý hình ảnh: 4 khung nhỏ chụp JSON/Parquet/MongoDB/Web UI nối bằng mũi tên]*
+## SLIDE 11 — CHỈ SỐ ĐỘ TIN CẬY (TRUST SCORE) & PHÁT HIỆN LỆCH SAO–LỜI
+- **Điểm Tin Cậy (Trust Score, thang `0 – 100`):** Chỉ số tổng hợp từ tỷ lệ cảm xúc tích cực/tiêu cực, điểm sao trung bình và kích thước mẫu hợp lệ; sử dụng kỹ thuật **làm mượt thống kê Bayesian** nhằm tránh sai lệch điểm tuyệt đối ở các ứng dụng có ít đánh giá.
+- **Độ lệch Sao–Lời (Rating–Sentiment Gap):** Định lượng khoảng cách giữa điểm sao hiển thị và mức độ hài lòng thực tế rút ra từ văn bản → nhận diện các ứng dụng có dấu hiệu **điểm sao cao nhưng phản hồi thực tế tiêu cực**.
+- **Phân hạng kết luận trực quan:**
+  - **Đáng tin cậy** (`≥ 75 điểm`) • **Cân nhắc** (`50 – 74 điểm`) • **Cảnh báo nhiều phàn nàn** (`< 50 điểm`).
 
 ---
 
-# PHẦN 3: TÍNH NĂNG, MÔ HÌNH NLP & KHAI PHÁ DỮ LIỆU
+## SLIDE 12 — KHAI PHÁ 1: PHÂN CỤM CHÂN DUNG ỨNG DỤNG (K-MEANS)
+- **Phương pháp:** Lựa chọn **`5.938`** thực thể đạt ngưỡng tin cậy thống kê (`≥ 50` bình luận hợp lệ), chuẩn hóa 7 đặc trưng hành vi (điểm sao, Trust Score, tỷ lệ khen/chê, độ lệch sao–lời, quy mô đánh giá) chống ảnh hưởng ngoại lai và phân cụm bằng **K-Means (k = 5)**.
+- **Kết quả thực nghiệm (`1,82 giây`, chỉ số tách cụm `Silhouette Score = 0,2491`):**
 
-## SLIDE 13 — PIPELINE NLP TIẾNG VIỆT ĐA NGÀNH (`SentimentNLPPipeline`)
-1. **Tiền xử lý & Lọc nhiễu (từ điển 70.000 từ):**
-   - Chuẩn hóa teencode (`ko → không`, `dc → được`, `bt → bình thường`), giữ từ phủ định (`không lỗi`, `chẳng lag`).
-   - Phân loại & lọc nhiễu tự động: `EMPTY` (`474k`), `EMOJI_ONLY` (`197k`), `SPAM / GIBBERISH / OFF_TOPIC` → giữ lại **`26.938.619` (`76,13%`)** bình luận chất lượng cao.
-2. **Phân loại Cảm xúc 3 lớp (SVM — `3_Max_Single_F1_SVM.pkl`):**
-   - Chạy phân tán qua Spark **`mapInPandas` + Apache Arrow** đạt thông lượng **`~2.100 bình luận/giây`** (`local[4]`).
-   - Gán nhãn `Positive` (`18,33M`), `Neutral` (`1,73M`), `Negative` (`6,87M`).
-3. **Trích xuất 8 Khía cạnh (Aspect-Based Sentiment):**
-   - *Hiệu năng/Lag • Giao diện/UX • Tính năng • Thanh toán/Giá • Hỗ trợ KH • Cập nhật/Lỗi • Bảo mật/Tài khoản • Quảng cáo*.
-
----
-
-## SLIDE 14 — CHỈ SỐ ĐỘ TIN CẬY (TRUST SCORE) & ĐỘ LỆCH SAO–LỜI
-- **Điểm Tin Cậy NLP (`trust_score`, thang `0 – 100`):** Tổng hợp từ tỷ lệ bình luận tích cực, tiêu cực, số lượng mẫu hợp lệ (Bayesian smoothing) và điểm sao.
-- **Độ lệch Sao–Lời (`rating_sentiment_gap`):** So sánh điểm sao chuẩn hóa với tỷ lệ hài lòng thực tế từ nội dung bình luận → phát hiện ngay các app **sao cao ảo nhưng bình luận phàn nàn nhiều** (hoặc ngược lại).
-- **Nhãn kết luận nhanh (`verdict_label`):** `Đáng tin cậy` (`≥ 75`), `Cân nhắc` (`50–74`), `Cảnh báo nhiều phàn nàn` (`< 50`).
-
----
-
-## SLIDE 15 — KHAI PHÁ DỮ LIỆU 1: PHÂN CỤM CHÂN DUNG ỨNG DỤNG (K-MEANS)
-- **Đầu vào:** `5.938` ứng dụng/sản phẩm đủ điều kiện (`valid_reviews ≥ 50`), chuẩn hóa 7 đặc trưng bằng `log1p` + `RobustScaler` (chống lệch quy mô từ `50` đến `800.000` bình luận).
-- **Kết quả (`1,82 giây`, `Silhouette Score = 0,2491`):**
-
-| Cụm K-Means (Persona) | Số App | Sao TB | Trust Score | % Khen | % Chê |
+| Cụm chân dung (Persona) | Số thực thể | Sao TB | Trust Score | % Tích cực | % Tiêu cực |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Ứng dụng uy tín & ổn định** | `1.980` | `4,36★` | `84,5` | `82,8%` | `12,5%` |
 | **Trải nghiệm trung bình** | `1.270` | `3,54★` | `64,0` | `61,0%` | `31,7%` |
@@ -181,108 +155,80 @@
 
 ---
 
-## SLIDE 16 — KHAI PHÁ DỮ LIỆU 2: PHÁT HIỆN BÃO TIÊU CỰC (ANOMALY) & N-GRAM
-- **Daily Anomaly Detection (`93,6s`):** Dùng thống kê **Z-score** trên `4,18M` dòng `daily_metrics` → phát hiện **`576` app/sản phẩm** có bão tiêu cực (**`7.131` ngày bất thường** gắn cờ `is_anomaly: true`).
-- **N-gram Pros/Cons (`41,09s`):** Trích xuất cụm từ khen/chê nổi bật cho **`5.615` app/sản phẩm**.
+## SLIDE 13 — KHAI PHÁ 2: PHÁT HIỆN BẤT THƯỜNG (ANOMALY) & CỤM TỪ N-GRAM
+- **Phát hiện bất thường chuỗi thời gian (`93,6s`):** Ứng dụng thống kê **Z-score** trên `4,18 triệu` bản ghi theo ngày → xác định **`576`** thực thể từng xuất hiện đột biến tiêu cực (**`7.131` ngày bất thường**).
+- **Khai thác cụm từ đặc trưng N-gram (`41,09s`):** Tự động trích xuất các cụm từ phản hồi tích cực/tiêu cực tiêu biểu cho **`5.615`** thực thể.
 
-### Case Study kiểm chứng khớp sự cố thực tế ngoài đời:
-1. **Google (`google_play`):** Đỉnh bão **`22/06/2021`** (`11.443` BL, `6.753` chê, **`Z-score = 2.003,17`**) • N-gram: **`"sửa lỗi"`, `"cập_nhật xong"`, `"google liên_tục"`, `"liên_tục dừng"`** → *Khớp chính xác sự cố sập app Google toàn cầu ngày 22/06/2021!*
-2. **Facebook (`google_play`):** Đỉnh bão **`05/03/2024`** (`10.060` BL, `7.511` chê, **`Z-score = 1.139,56`**) • N-gram: **`"tài khoản"`, `"xác_nhận danh tính"`, `"khóa tài"`** → *Khớp chính xác sự cố sập & đăng xuất hàng loạt Meta toàn cầu ngày 05/03/2024!*
-
----
-
-## SLIDE 17 — GIAO DIỆN NGƯỜI DÙNG CUỐI (FRONTEND) & DATA OPS (STREAMLIT)
-- **Web Người dùng cuối (Frontend tách biệt trên Vercel qua FastAPI):**
-  - Tìm kiếm không dấu + đề xuất nhanh (autocomplete), lọc theo Nền tảng / Thể loại / Cụm K-Means.
-  - Hồ sơ App chuyên sâu: Trust Score, 8 Khía cạnh, cụm từ Khen/Chê N-gram, biểu đồ Xu hướng tích lũy & chấm đỏ ngày bão Anomaly, so sánh 2–4 App, kiểm thử NLP trực tiếp.
-- **Trung tâm Giám sát Data Ops (`Streamlit` 4 Tab):**
-  - Giám sát sống HDFS / Kafka / MongoDB, dung lượng 3 tầng, luồng Streaming realtime, nạp file Parquet ngoài luồng (tới 4 GB), chạy Batch NLP / Data Mining / Cắt gọn MongoDB 1 chạm.
-- *[Gợi ý hình ảnh: Chụp 2 ảnh giao diện đẹp nhất — Trang Hồ sơ App (có K-Means + N-gram + Biểu đồ) và Tab Hạ tầng Data Ops]*
+### Kiểm chứng thực tế: Tương khớp sự cố công nghệ toàn cầu
+1. **Google (`google_play`):** Ghi nhận đỉnh bất thường ngày **`22/06/2021`** (`11.443` đánh giá, `6.753` tiêu cực, **`Z-score = 2.003`**) kèm cụm từ **`"sửa lỗi"`, `"cập nhật xong"`, `"liên tục dừng"`** → *Tương khớp chính xác sự cố ngừng hoạt động toàn cầu của ứng dụng Google.*
+2. **Facebook (`google_play`):** Ghi nhận đỉnh bất thường ngày **`05/03/2024`** (`10.060` đánh giá, `7.511` tiêu cực, **`Z-score = 1.139`**) kèm cụm từ **`"tài khoản"`, `"xác nhận danh tính"`, `"khóa tài"`** → *Tương khớp chính xác sự cố gián đoạn và đăng xuất diện rộng của Meta toàn cầu.*
 
 ---
 
-# PHẦN 4: TRIỂN KHAI CỤM 3 MÁY, KIỂM THỬ & HƯỚNG PHÁT TRIỂN
+# PHẦN 4: THỰC NGHIỆM & ĐÁNH GIÁ HỆ THỐNG
 
-## SLIDE 18 — TRIỂN KHAI CỤM PHÂN TÁN 4 TẦNG TRÊN 3 MÁY (TAILSCALE — \$0)
-| Máy (IP Tailscale) | HDFS | Spark Standalone | MongoDB `rs0` | Kafka KRaft |
-| :--- | :--- | :--- | :--- | :--- |
-| **Máy 1 (`100.84.230.46`)** | NameNode + DataNode 1 (`1.300` blocks) | Master (`:7077`) + Worker 1 (`4c/4GB`) | **PRIMARY** (`priority: 2`) | Node 1 (Follower) |
-| **Máy 2 (`100.65.251.16`)** | DataNode 2 (`635` blocks) | Worker 2 (`4c/4GB`) | **SECONDARY** (`health: 1`) | Node 2 (**Leader**) |
-| **Máy 3 (`100.94.158.70`)** | DataNode 3 (`665` blocks) | Worker 3 (`4c/2GB`) | **SECONDARY** (`health: 1`) | Node 3 (Follower) |
+## SLIDE 14 — THỰC NGHIỆM 1: HIỆU NĂNG DỮ LIỆU LỚN (HDFS, SPARK & STREAMING)
+| Kịch bản kiểm thử Big Data | Kết quả đo thực tế | Đánh giá |
+| :--- | :--- | :---: |
+| **Tối ưu tệp nhỏ (HDFS Compaction)** | Giảm `30.575 → 398` tệp (**`-98,7%`**); bảo toàn `100%` **`34.656.014`** dòng | ✅ Đạt |
+| **Mở rộng ngang Spark (`34,65M` dòng)** | `1 Worker (4c)`: `24,46s` → **`3 Workers (12c)`: `16,39s` (`2,11M dòng/s`, `1,49×`)** | ✅ Đạt |
+| **Thông lượng NLP thuần (100% có chữ)** | `30.000` BL tiếng Việt (TB `89` ký tự, `96,1%` hợp lệ) trong **`15,45s` (`1.941 BL/s`)** | ✅ Đạt |
+| **Stress Test Streaming (`5.000` BL/đợt)** | Kafka Produce `2,06s` (`2.426` tin/s) → Spark NLP + Dual-Sink **`31,28s` (khớp `100%`)** | ✅ Đạt |
+| **Lưu lượng thực tế & Khóa phân tán** | Phát sinh `285–390 BL/giờ` (quét bù `50.374 BL/giờ ≈ 8,4%` trần); Lock chặn **`3,59s`** | ✅ Đạt |
 
-- **Tổng tài nguyên cụm:** `3 DataNodes` (`1,72 TB` capacity, `0` block thiếu, `635 + 665 = 1.300` khớp tuyệt đối) • `3 Spark Workers` (`12 Cores / 10 GB RAM`) • `3 MongoDB Voting Nodes` • `3 Kafka Brokers` (`Lag = 0`).
-- *[Gợi ý hình ảnh: Chụp ghép Spark Master UI `:8080` (3 Workers ALIVE) + HDFS UI `:9870` (3 DataNodes)]*
+- **Nhận xét kỹ thuật:** Với tác vụ nhỏ (`2,02M` dòng, `7,49s`), chi phí mạng VPN vượt lợi ích song song (`2W: 8,72s`); mở rộng ngang chỉ phát huy rõ trên kho dữ liệu lớn (`34,65M` dòng → tăng tốc `1,49×`).
 
 ---
 
-## SLIDE 19 — KIỂM THỬ 1: TỐI ƯU SMALL FILES & TOÀN VẸN KHỬ TRÙNG LẶP
-### Tối ưu HDFS Small Files (`--compact-silver` Atomic Swap)
-| Chỉ số | Trước Compaction | Sau Compaction | Cải thiện |
+## SLIDE 15 — THỰC NGHIỆM 2: TỐI ƯU MONGODB & CHỊU TẢI API
+### Hiệu quả Compound Index trên `4,19 triệu` dòng `daily_metrics` (365 ngày)
+- **Không có Index (`COLLSCAN`):** `2.082,2 ms` (`2,08 giây`) → **Có Compound Index `(entity_key, date)`:** **`7,86 ms`** (**nhanh hơn gấp `265 lần`!**)
+- **Các truy vấn MongoDB khác:** Cảnh báo bất thường **`8,2 ms`** • Tìm kiếm không dấu **`44,0 ms`** • Cụm K-Means **`57,5 ms`** • Thống kê tổng quan **`58,9 ms`**.
+
+### Kiểm thử chịu tải đồng thời FastAPI (`10` luồng đồng thời × `50` yêu cầu / endpoint, `0%` lỗi)
+| Nhóm API | Trung vị (P50) | Phân vị 95 (P95) | Thông lượng (RPS) |
 | :--- | :---: | :---: | :---: |
-| **Số file Parquet Silver** | `30.575` files | **`398` files** | **Giảm `98,7%`** |
-| **Số block DataNode Máy 1** | `31.352` blocks | **`1.300` blocks** | **Giảm `95,9%`** |
-| **Số bản ghi bảo toàn** | `34.656.014` | **`34.656.014`** | **Khớp 100%** |
+| Truy vấn 5 cụm K-Means | `34,4 ms` | `40,4 ms` | **`268,8 req/s`** |
+| Truy vấn cảnh báo bất thường | `39,1 ms` | `46,4 ms` | **`233,3 req/s`** |
+| Truy vấn thống kê tổng quan | `41,5 ms` | `51,3 ms` | **`220,1 req/s`** |
+| Tìm kiếm ứng dụng (`"lien quan"`) | `103,7 ms` | `163,2 ms` | **`83,1 req/s`** |
+| Truy xuất chuỗi thời gian 365 ngày | `153,3 ms` | `265,8 ms` | **`56,8 req/s`** |
 
-### Kiểm chứng Toàn vẹn Khử trùng lặp & Unit Tests
-- **Deduplication trên cụm Spark 3 Worker:** `1.000` bản ghi đầu vào (chèn `50` bản ghi trùng `record_id`) → đầu ra chính xác **`950` bản ghi duy nhất (`PASS`)**.
-- **Bộ Kiểm thử Tự động:** **24/24 PASS** (`test_mongo` 6/6 • `test_hdfs_spark_system` 4/4 • `test_data_mining` 3/3 • `test_nlp_pipeline` 11/11).
-
----
-
-## SLIDE 20 — KIỂM THỬ 2: MỞ RỘNG NGANG SPARK (HORIZONTAL SCALING)
-- **Bài toán đo:** Quét và tổng hợp (`groupBy("source_domain", "sentiment_label")`) trên **toàn bộ `34.656.014` bản ghi HDFS Silver** qua mạng Tailscale.
-
-| Cấu hình cụm Spark | Tổng dòng quét | Thời gian | Thông lượng | Tăng tốc |
-| :--- | :---: | :---: | :---: | :---: |
-| **1 Worker (`4 cores`)** | `34.656.014` | `24,46 giây` | `1.416.844 dòng/giây` | `1,00×` |
-| **3 Workers (`12 cores`)** | `34.656.014` | **`16,39 giây`** | **`2.114.461 dòng/giây`** | **`1,49×` (+49%)** |
-
-- **Thông lượng NLP phân tán (`mapInPandas` + Arrow, `local[4]`):** `30.000` bình luận Tiki trong **`13,62 – 14,96 giây`** (**`~2.100 BL/giây`**).
-- **Streaming End-to-End & Distributed Lock:** Khóa phân tán MongoDB chặn xung đột ghi HDFS chính xác (`3,59s`); luồng `50` bình luận qua Kafka 3-Node (`0,13s` produce / `0,74s` consume) → Spark NLP → HDFS + MongoDB `rs0` đạt khớp **`100%` (`50/50`)**.
-- **Nhận xét kỹ thuật:** Trên mạng VPN gia đình (Tailscale WAN), băng thông truyền chéo block giữa các laptop (ví dụ `2W` đọc `35,39M` dòng mất `152,79s` khi mạng relay/chậm) là yếu tố giới hạn tốc độ chính — không phải CPU.
+- **Kiểm chứng cơ chế bảo vệ (Rate Limiting):** Gửi liên tiếp `21` yêu cầu phân tích NLP → `20` yêu cầu đầu thành công (`HTTP 200`), yêu cầu thứ **`21`** bị chặn đúng ngưỡng thiết kế (`HTTP 429`).
 
 ---
 
-## SLIDE 21 — KIỂM THỬ 3: HIỆU NĂNG PHỤC VỤ MONGODB & CHỊU TẢI FASTAPI
-### Độ trễ truy vấn MongoDB `rs0` (sau khi tối ưu Compound Index & Aggregation)
-- Anomaly Alerts: **`8,23 ms`** • Timeline `365 ngày` (trên **`4,18M` docs**): **`10,15 ms`** • Tìm kiếm không dấu: **`44,01 ms`** • K-Means Clusters: **`57,51 ms`** • Tổng quan `$group`: **`58,85 ms`**.
+## SLIDE 16 — THỰC NGHIỆM 3: KIỂM THỬ CHỊU LỖI 4 TẦNG (CHAOS TESTING)
+*(Giả lập ngừng đột ngột từng thành phần trên Nút 1 trong điều kiện cụm 3 nút đang vận hành)*
 
-### Chịu tải đồng thời FastAPI (`10` luồng × `50` request / endpoint, `0%` lỗi)
-| Endpoint | P50 (ms) | P95 (ms) | Thông lượng (RPS) |
-| :--- | :---: | :---: | :---: |
-| `GET /api/insights/clusters` | `34,43` | `40,40` | **`268,8 req/s`** |
-| `GET /api/insights/anomalies` | `39,08` | `46,43` | **`233,3 req/s`** |
-| `GET /api/overview` | `41,48` | `51,26` | **`220,1 req/s`** |
-| `GET /api/apps?q=lien+quan` | `103,66` | `163,23` | **`83,1 req/s`** |
-| `GET /api/apps/{id}/timeline` | `153,28` | `265,82` | **`56,8 req/s`** |
-
-- **Bảo mật API:** Rate Limit `POST /api/nlp/analyze` (`20/20` đầu `HTTP 200`, request `#21` → **`HTTP 429 PASS`**) + đầy đủ 3 **Security Headers**.
+| Thành phần giả lập sự cố | Khả năng tự phục hồi & Toàn vẹn dữ liệu | Thời gian hòa cụm lại |
+| :--- | :--- | :---: |
+| **1. MongoDB Primary** | Nút 3 tự động bầu lên **Primary mới sau `3,80s`**, truy vấn trực tuyến thành công sau **`3,83s`** (đủ `11.142` thực thể) | **`3,05 giây`** |
+| **2. Kafka Broker 1** | 2 Broker còn lại duy trì Quorum `2/3`, gửi/nhận đủ **`50/50` bản ghi (`0` mất gói)** trong `0,22s / 1,16s` | **`10,95 giây`** (`Lag = 0`) |
+| **3. HDFS DataNode 1** | Đọc trực tiếp **`233.170` dòng** từ 2 DataNode còn lại (**`0` gián đoạn**, `11,50s`), `fsck` xác nhận **`0` block thiếu** | **`7,23 giây`** |
+| **4. Spark Worker 1** | Ngừng giữa tác vụ → Master tự động tái lập lịch sang 2 Worker còn lại, hoàn tất đủ **`2.011.818` dòng (`0` lỗi)** | **`6,15 giây`** |
 
 ---
 
-## SLIDE 22 — KIỂM THỬ 4: KHẢ NĂNG CHỊU LỖI CỤM 4 TẦNG (CHAOS TEST — ĐÃ BẤM GIỜ THỰC TẾ)
-| Thành phần giả lập sập | Hành động thử nghiệm | Kết quả phục hồi & Thời gian đo thực tế |
+# PHẦN 5: SẢN PHẨM, HƯỚNG PHÁT TRIỂN & KẾT LUẬN
+
+## SLIDE 17 — GIAO DIỆN SẢN PHẨM (WEB NGƯỜI DÙNG & GIÁM SÁT VẬN HÀNH)
+- **Cổng thông tin Người dùng cuối (Frontend trên Vercel):**
+  - Tìm kiếm tiếng Việt không dấu, bộ lọc đa tiêu chí theo Nền tảng, Thể loại và 5 cụm K-Means.
+  - Hồ sơ phân tích chuyên sâu: Điểm Trust Score, biểu đồ 8 khía cạnh, cụm từ N-gram nổi bật, biểu đồ diễn biến theo ngày đánh dấu các điểm bão Anomaly, đối sánh 2–4 ứng dụng và công cụ thử nghiệm NLP trực tuyến.
+- **Bảng điều khiển Giám sát Vận hành (Streamlit — 4 phân hệ):**
+  - Giám sát sức khỏe cụm 3 nút (HDFS / Kafka / MongoDB), theo dõi luồng Streaming cận thời gian thực, hỗ trợ nạp tệp dữ liệu lớn (tới 4 GB) và kích hoạt quy trình Batch NLP / Data Mining tập trung.
+- *[Gợi ý hình ảnh: 2 ảnh chụp màn hình — Hồ sơ phân tích ứng dụng và Bảng giám sát hạ tầng → dẫn trực tiếp sang phần Demo sống]*
+
+---
+
+## SLIDE 18 — HƯỚNG PHÁT TRIỂN & KẾT LUẬN
+| Hạng mục | Hiện trạng hệ thống | Hướng mở rộng tiếp theo |
 | :--- | :--- | :--- |
-| **MongoDB Primary (Máy 1)** | `docker stop nhom12-mongo-rs` | **Máy 3 (`100.94.158.70`) tự bầu lên `PRIMARY` sau `3,80s`**, truy vấn sống OK sau **`3,83s`** (đủ **`11.142` thực thể**); bật lại rejoin sau **`3,05s`** |
-| **Kafka Broker 1 (Máy 1)** | `docker stop nhom12-kafka-rs` | 2 Broker còn lại giữ Quorum `2/3`, gửi/nhận **`50/50` tin nhắn (`acks=all`, `0` mất gói)** trong `0,22s / 1,16s`; bật lại bắt kịp **`Lag = 0` sau `10,95s`** |
-| **HDFS DataNode 1** | Tắt riêng `DataNode` (giữ `NameNode`) | Đọc ngay **`233.170` dòng** từ 2 DataNode còn lại (**`0` gián đoạn**, `11,50s`), `fsck HEALTHY` / **`Missing = 0`** (`9.352/9.352` blocks); bật lại rejoin sau **`7,23s`** |
-| **Spark Worker 1** | Tắt nóng `Worker + Executor` ở giây `+4s` giữa job | Master tự bắt `Lost executor 2`, dồn task sang 2 Worker còn lại, job **`SUCCEEDED` đủ `2.011.818` dòng (`0` lỗi)**; bật lại rejoin sau **`6,15s`** |
+| **Sẵn sàng cao cho tầng điều phối** | Dự phòng 3 nút ở tầng lưu trữ/xử lý/CSDL/Kafka; đơn nút ở NameNode & Spark Master | Triển khai **HDFS NameNode HA** và **Spark Master HA (Active/Standby)** |
+| **Kiến trúc lưu trữ mở rộng** | Apache Parquet kết hợp Khóa phân tán và Gom tệp nguyên tử | Nâng cấp sang định dạng bảng **Delta Lake / Apache Iceberg** hỗ trợ giao dịch ACID |
+| **Mô hình ngôn ngữ sâu** | Mô hình SVM tối ưu tốc độ trên CPU (`~2.100 BL/s`) | Chuyển dịch sang mô hình **PhoBERT / Transformer** trên hạ tầng GPU |
+| **Vận hành & Giám sát tự động** | FastAPI đơn nút + Cloudflare Tunnel + bảng giám sát Streamlit | Triển khai FastAPI đa nút cân bằng tải và hệ thống cảnh báo **Prometheus / Grafana** |
 
----
-
-## SLIDE 23 — HƯỚNG PHÁT TRIỂN & CẢI TIẾN
-*(Trình bày dạng bảng 3 cột minh bạch & chuyên nghiệp)*
-
-| Hạng mục | Cơ sở hiện tại | Hướng mở rộng tiếp theo |
-| :--- | :--- | :--- |
-| **Độ sẵn sàng Master (HA)** | 3 node cho DataNode/Worker/Mongo/Kafka; 1 NameNode & 1 Spark Master | Triển khai **HDFS HA NameNode** (JournalNode) & **Spark HA Master** |
-| **Định dạng Data Lake** | Parquet thuần + Distributed Lock + Atomic Swap Compaction | Chuyển sang **Delta Lake / Apache Iceberg** hỗ trợ ACID & `MERGE INTO` |
-| **Mô hình AI / NLP** | SVM 3 lớp (`~2.100 BL/s` trên CPU laptop) + 8 khía cạnh | Nâng cấp lên **PhoBERT / Transformer** trên cụm GPU để tăng hiểu ngữ cảnh sâu |
-| **Tầng Web Public (24/7)** | FastAPI trên Máy 1 + Cloudflare Quick Tunnel | Chạy FastAPI trên ≥2 máy + **Cloudflare Named Tunnel** (tên miền cố định, HA tự chuyển tải) |
-| **Giám sát (Observability)** | Streamlit DevOps Dashboard + `pipeline_runs` | Tích hợp **Prometheus + Grafana** cảnh báo tự động Kafka Lag, RAM/Disk & P95 API |
-
----
-
-## SLIDE 24 — KẾT LUẬN & CẢM ƠN
-- **Tóm tắt thành tựu:** Hoàn thiện hệ thống **ReviewPulse** xử lý **35,38 triệu+ đánh giá / 11.142 ứng dụng & sản phẩm** trên cụm **phân tán đủ 4 tầng (HDFS + Spark + Kafka KRaft + MongoDB `rs0`)** với chi phí **\$0**, tích hợp trọn bộ **NLP tiếng Việt + 3 bài toán Data Mining** đã kiểm chứng bằng số liệu định lượng & sự cố thực tế.
-- **Demo trực tiếp & Q&A** — *Cảm ơn Thầy/Cô và các bạn đã lắng nghe!*
+- **Kết luận:** Đề tài đã xây dựng và kiểm chứng hoàn chỉnh hệ thống **ReviewPulse** xử lý **35,39 triệu đánh giá / 11.142 thực thể** trên cụm **3 nút phân tán trọn vẹn 4 tầng** với chi phí hạ tầng **\$0**, tích hợp đầy đủ NLP tiếng Việt, 3 bài toán khai phá dữ liệu và kiểm thử chịu lỗi định lượng.
+- **Demo trực tiếp & Thảo luận (Q&A)** — *Trân trọng cảm ơn Quý Thầy/Cô và các bạn đã lắng nghe!*
